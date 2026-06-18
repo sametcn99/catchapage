@@ -1,3 +1,4 @@
+import "./src/bun-shim"
 import { PageCaptureRunner } from "./src/pageCaptureRunner"
 import { loadUrlsFromFile } from "./src/loadUrlsFromFile"
 import { config } from "./src/config"

@@ -1,3 +1,4 @@
+import { mkdirSync } from "node:fs"
 import { chromium } from "playwright"
 import type { CaptureOutcome } from "./captureOutcome"
 import { joinPath } from "./joinPath"
@@ -142,10 +143,7 @@ export class PageCaptureRunner {
   }
 
   private async ensureDir(dir: string) {
-    const result = Bun.spawnSync(["mkdir", "-p", dir])
-    if (!result.success) {
-      throw new Error(`Failed to create directory: ${dir}`)
-    }
+    mkdirSync(dir, { recursive: true })
   }
 
   private slugifyUrl(rawUrl: string, index: number): string {
