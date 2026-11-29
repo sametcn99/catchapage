@@ -162,6 +162,9 @@ test("official uBlock Origin Lite blocks fixture ads while preserving page conte
     const unpacked = await readdir(join(root, "extensions"))
     assert.equal(unpacked.length, 1)
     assert.match(unpacked[0], /^ublock-origin-lite-/)
+    await assert.rejects(stat(join(root, "extensions", unpacked[0], "_metadata")), {
+      code: "ENOENT",
+    })
 
     const disabled = await complete(store.enqueue(profile.id, list.id))
     assert.ok(disabled.html.every((html) => html.includes('data-ad-fixture="executed"')))

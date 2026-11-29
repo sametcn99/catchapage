@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { unzipSync } from "fflate"
 import { type BrowserContext, type BrowserContextOptions, chromium } from "playwright"
 
@@ -219,17 +219,26 @@ export async function openFilteredContext(
   timeout: number,
   signal: AbortSignal,
 ): Promise<CaptureContext> {
+  const deadline = Date.now() + timeout
   const directory = await mkdtemp(join(tmpdir(), "catchapage-ubol-"))
   const cleanup = () => rm(directory, { recursive: true, force: true, maxRetries: 3 })
   let context: BrowserContext | undefined
   const abort = () => void context?.close().catch(() => {})
   try {
     signal.throwIfAborted()
-    context = await chromium.launchPersistentContext(directory, {
+    const instance = join(directory, "extension")
+    // Chromium rewrites the static rule indexes inside an unpacked extension directory.
+    // Give each browser its own copy so parallel launches cannot delete each other's indexes.
+    await cp(extension, instance, {
+      recursive: true,
+      filter: (source) => basename(source) !== "_metadata",
+    })
+    signal.throwIfAborted()
+    context = await chromium.launchPersistentContext(join(directory, "profile"), {
       ...options,
       channel: "chromium",
-      timeout,
-      args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`],
+      timeout: Math.max(1, deadline - Date.now()),
+      args: [`--disable-extensions-except=${instance}`, `--load-extension=${instance}`],
     })
     signal.addEventListener("abort", abort, { once: true })
     signal.throwIfAborted()
