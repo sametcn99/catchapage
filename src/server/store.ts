@@ -122,7 +122,7 @@ export class Store {
   }
 
   close() {
-    this.db.close()
+    this.db.close(true)
   }
 
   private transaction<T>(fn: () => T): T {

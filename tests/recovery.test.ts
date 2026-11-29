@@ -57,7 +57,7 @@ test("restart recovers a complete capture despite earlier damaged or unpublished
           .run(id)
       })()
     } finally {
-      database.close()
+      database.close(true)
     }
     await writeFile(join(directory, bad.relative, "capture.json"), "{broken json")
     await unlink(join(directory, missing.relative, "page.html"))
