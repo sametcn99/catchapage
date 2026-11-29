@@ -1,0 +1,428 @@
+import { spawn } from "node:child_process"
+import { randomBytes, timingSafeEqual } from "node:crypto"
+import { once } from "node:events"
+import { createReadStream } from "node:fs"
+import { mkdir, realpath, stat } from "node:fs/promises"
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
+import type { AddressInfo } from "node:net"
+import { extname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import type { Readable } from "node:stream"
+import { pipeline } from "node:stream/promises"
+import { devices as playwrightDevices } from "playwright"
+import { ZipFile } from "yazl"
+import { z } from "zod"
+import { devices, listSchema, profileSchema, scheduleSchema, statuses } from "../model.js"
+import { localInstant } from "./schedule.js"
+import { validateNetwork } from "./network.js"
+import { pidIsDead, registrationError, WorkerService } from "./platform.js"
+import { HttpError, LEASE_MS, Store } from "./store.js"
+import { createUpdateChecker } from "./updates.js"
+
+const profilePayload = profileSchema.superRefine((profile, context) => {
+  for (const device of devices) {
+    const name = profile.options[device].descriptor
+    if (name && !Object.hasOwn(playwrightDevices, name)) {
+      context.addIssue({
+        code: "custom",
+        path: ["options", device, "descriptor"],
+        message: "Playwright device preset was not found.",
+      })
+    }
+  }
+  try {
+    validateNetwork(profile.network)
+  } catch (error) {
+    context.addIssue({
+      code: "custom",
+      path: ["network"],
+      message: error instanceof Error ? error.message : String(error),
+    })
+  }
+})
+
+const id = z.string().uuid()
+const newRun = z.object({ profileId: id, listId: id })
+const date = z.coerce.number().int().min(0).max(8640000000000000).optional()
+const filters = z.object({
+  q: z.string().trim().max(500).optional(),
+  from: date,
+  to: date,
+  device: z.enum(devices).optional(),
+  status: z.enum(statuses).optional(),
+  source: z.enum(["manual", "scheduled"]).optional(),
+  sort: z.enum(["createdAt", "durationMs", "status", "firstUrl"]).default("createdAt"),
+  direction: z.enum(["asc", "desc"]).default("desc"),
+  page: z.coerce.number().int().min(1).max(1000000).default(1),
+  size: z.coerce.number().int().min(1).max(100).default(20),
+})
+
+const safeEqual = (a: string, b: string) => {
+  const left = Buffer.from(a)
+  const right = Buffer.from(b)
+  return left.length === right.length && timingSafeEqual(left, right)
+}
+
+function json(response: ServerResponse, value: unknown, status = 200) {
+  response.writeHead(status, { "Content-Type": "application/json; charset=utf-8" })
+  response.end(JSON.stringify(value))
+}
+
+async function body(request: IncomingMessage): Promise<unknown> {
+  if (request.headers["content-type"]?.split(";")[0] !== "application/json") {
+    throw new HttpError(415, "A JSON request body is required.")
+  }
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of request) {
+    size += chunk.length
+    if (size > 4 * 1024 * 1024) throw new HttpError(413, "The request is too large.")
+    chunks.push(chunk)
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"))
+  } catch {
+    throw new HttpError(400, "The JSON request could not be read.")
+  }
+}
+
+function parse<T>(schema: z.ZodType<T>, value: unknown): T {
+  const result = schema.safeParse(value)
+  if (result.success) return result.data
+  const message = result.error.issues
+    .map((issue) => {
+      const location =
+        issue.path[0] === "entries" && typeof issue.path[1] === "number"
+          ? `Line ${issue.path[1] + 1}`
+          : issue.path.join(".")
+      return location ? `${location} · ${issue.message}` : issue.message
+    })
+    .join("\n")
+  throw new HttpError(400, message)
+}
+
+function parseSchedule(value: unknown) {
+  const schedule = parse(scheduleSchema, value)
+  const rule = schedule.rule
+  if ((rule.type === "once" || rule.type === "interval") && rule.local) {
+    const instant = localInstant(rule.local, schedule.timezone)
+    if (instant === null) {
+      throw new HttpError(
+        400,
+        "rule.local · The selected local time does not exist in this time zone.",
+      )
+    }
+    if (rule.type === "once" && schedule.enabled && instant <= Date.now()) {
+      throw new HttpError(400, "rule.local · Choose a valid time in the future.")
+    }
+  }
+  return schedule
+}
+
+function within(directory: string, target: string) {
+  const path = relative(directory, target)
+  return path && path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path)
+}
+
+async function artifactPath(directory: string | null, file: string) {
+  if (!directory) throw new HttpError(404, "Artifact not found.")
+  try {
+    const base = await realpath(directory)
+    const path = await realpath(join(base, file))
+    if (!within(base, path) || !(await stat(path)).isFile())
+      throw new Error("Invalid artifact path")
+    return path
+  } catch {
+    throw new HttpError(404, "Artifact not found on disk.")
+  }
+}
+
+const staticTypes: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".woff2": "font/woff2",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+}
+const asciiAttachment = (name: string) =>
+  `attachment; filename="${name.replace(/[^0-9a-z._-]/gi, "_")}"`
+
+export type WebOptions = {
+  dataDir: string
+  webDir: string
+  entry: string
+  port: number
+}
+
+export async function serve(options: WebOptions) {
+  await stat(join(options.webDir, "index.html")).catch(() => {
+    throw new Error("The interface has not been built. Run bun run setup.")
+  })
+  const store = new Store(options.dataDir)
+  const service = new WorkerService(options.dataDir, options.entry)
+  const checkUpdates = createUpdateChecker()
+  const launchSecret = randomBytes(32).toString("hex")
+  // Each server instance uses its own bootstrap secret and cookie. Persistent state lives only in SQLite.
+  const session = randomBytes(32).toString("hex")
+  let origin = ""
+  let installing: Promise<void> | undefined
+
+  function install(repair = false) {
+    installing ??= service.install(repair).finally(() => {
+      installing = undefined
+    })
+    return installing
+  }
+
+  function wakeWorker() {
+    const lease = store.lease()
+    if (lease?.persistent && Date.now() - lease.heartbeat < LEASE_MS && !pidIsDead(lease.pid))
+      return
+    const subprocess = spawn(
+      process.execPath,
+      ["--no-env-file", options.entry, "--drain", "--data-dir", options.dataDir],
+      {
+        detached: true,
+        windowsHide: true,
+        stdio: "ignore",
+      },
+    )
+    subprocess.on("error", (error) => console.error(error.message))
+    subprocess.unref()
+  }
+
+  const server = createServer(async (request, response) => {
+    response.setHeader("X-Content-Type-Options", "nosniff")
+    response.setHeader("Referrer-Policy", "no-referrer")
+    response.setHeader("Cross-Origin-Resource-Policy", "same-origin")
+    response.setHeader("Cache-Control", "no-store")
+    response.setHeader(
+      "Content-Security-Policy",
+      "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'",
+    )
+    try {
+      if (!origin || request.headers.host !== new URL(origin).host)
+        throw new HttpError(403, "Invalid local server address.")
+      const url = new URL(request.url ?? "/", origin)
+      if (url.origin !== origin) throw new HttpError(403, "Invalid request URL.")
+      const parts = url.pathname.split("/").filter(Boolean)
+      const method = request.method ?? "GET"
+      if (parts[0] !== "api") {
+        if (method !== "GET") throw new HttpError(405, "Method not supported.")
+        const target =
+          parts[0] === "assets"
+            ? resolve(options.webDir, decodeURIComponent(url.pathname.slice(1)))
+            : join(options.webDir, "index.html")
+        if (!within(options.webDir, target)) throw new HttpError(404, "File not found.")
+        await stat(target).catch(() => {
+          throw new HttpError(404, "File not found.")
+        })
+        response.setHeader(
+          "Content-Type",
+          staticTypes[extname(target)] ?? "application/octet-stream",
+        )
+        await pipeline(createReadStream(target), response)
+        return
+      }
+
+      if (method !== "GET" && request.headers.origin !== origin)
+        throw new HttpError(403, "Request origin was rejected.")
+      const [, resource, key, action, fileKey] = parts
+      if (resource === "session" && method === "POST") {
+        const { token } = parse(z.object({ token: z.string() }), await body(request))
+        if (!safeEqual(token, launchSecret)) throw new HttpError(401, "Invalid launch token.")
+        response.setHeader("Set-Cookie", `catchapage=${session}; HttpOnly; SameSite=Strict; Path=/`)
+        json(response, { ok: true })
+        return
+      }
+      const cookie =
+        request.headers.cookie
+          ?.split(";")
+          .map((value) => value.trim())
+          .find((value) => value.startsWith("catchapage="))
+          ?.slice("catchapage=".length) ?? ""
+      if (!safeEqual(cookie, session))
+        throw new HttpError(401, "Reopen the application with bun start.")
+
+      if (resource === "catalog" && !key && method === "GET") {
+        json(response, {
+          profiles: store.entities("profiles"),
+          lists: store.entities("lists"),
+          settings: store.settings(),
+          descriptors: Object.keys(playwrightDevices).sort(),
+        })
+        return
+      }
+      if ((resource === "profiles" || resource === "lists") && !action) {
+        if ((!key && method === "POST") || (key && method === "PUT")) {
+          const payload = await body(request)
+          const entity =
+            resource === "profiles"
+              ? store.save(resource, parse(profilePayload, payload), key && parse(id, key))
+              : store.save(resource, parse(listSchema, payload), key && parse(id, key))
+          json(response, entity, key ? 200 : 201)
+          return
+        }
+        if (key && method === "DELETE") {
+          store.delete(resource, parse(id, key))
+          json(response, { ok: true })
+          return
+        }
+      }
+      if (resource === "settings" && !key && method === "PUT") {
+        const { outputRoot } = parse(
+          z.object({ outputRoot: z.string().trim().min(1).max(2048) }),
+          await body(request),
+        )
+        const path = resolve(outputRoot)
+        try {
+          await mkdir(path, { recursive: true })
+        } catch (error) {
+          throw new HttpError(
+            400,
+            `Could not create the output directory: ${registrationError(error)}`,
+          )
+        }
+        json(response, store.setOutputRoot(path))
+        return
+      }
+      if (resource === "background") {
+        if (!key && method === "GET") {
+          json(response, await service.status(store))
+          return
+        }
+        if (key === "repair" && method === "POST") {
+          await install(true).catch((error) => {
+            throw new HttpError(409, `${registrationError(error)}\n${service.repair}`)
+          })
+          json(response, await service.status(store))
+          return
+        }
+      }
+      if (resource === "schedules") {
+        if (!key && method === "GET") {
+          json(response, store.schedules())
+          return
+        }
+        if ((!key && method === "POST") || (key && !action && method === "PUT")) {
+          const payload = parseSchedule(await body(request))
+          const draft = store.saveSchedule({ ...payload, enabled: false }, key && parse(id, key))
+          let saving = draft
+          let warning: string | undefined
+          if (payload.enabled) {
+            try {
+              await install()
+              saving = store.activateSchedule(draft.id)
+            } catch (error) {
+              warning = `The schedule was saved as a draft. ${registrationError(error)}\n${service.repair}`
+            }
+          }
+          json(response, { schedule: saving, warning }, key ? 200 : 201)
+          return
+        }
+        if (key && action === "run" && method === "POST") {
+          const runId = store.enqueue("", "", parse(id, key))
+          wakeWorker()
+          json(response, { id: runId }, 202)
+          return
+        }
+        if (key && !action && method === "DELETE") {
+          store.deleteSchedule(parse(id, key))
+          json(response, { ok: true })
+          return
+        }
+      }
+      if (resource === "updates" && !key && method === "GET") {
+        json(response, await checkUpdates(url.searchParams.get("refresh") === "1"))
+        return
+      }
+      if (resource === "overview" && !key && method === "GET") {
+        json(response, store.overview())
+        return
+      }
+      if (resource === "runs") {
+        if (!key && method === "POST") {
+          const { profileId, listId } = parse(newRun, await body(request))
+          const runId = store.enqueue(profileId, listId)
+          wakeWorker()
+          json(response, { id: runId }, 202)
+          return
+        }
+        if (!key && method === "GET") {
+          const { direction, ...filter } = parse(filters, Object.fromEntries(url.searchParams))
+          json(response, store.runs({ ...filter, ascending: direction === "asc" }))
+          return
+        }
+        if (key && !action && method === "GET") {
+          json(response, store.runDetail(parse(id, key)))
+          return
+        }
+        if (key && action === "cancel" && method === "POST") {
+          store.cancelRun(parse(id, key))
+          json(response, { ok: true })
+          return
+        }
+        if (key && action === "files" && fileKey && method === "GET") {
+          const run = store.runRow(parse(id, key))
+          const file = store.artifact(run.id, fileKey)
+          const path = await artifactPath(run.directory, file.relative)
+          response.setHeader(
+            "Content-Type",
+            file.kind === "png" ? "image/png" : "text/plain; charset=utf-8",
+          )
+          if (file.kind === "mhtml" || url.searchParams.has("download"))
+            response.setHeader("Content-Disposition", asciiAttachment(file.name))
+          await pipeline(createReadStream(path), response)
+          return
+        }
+        if (key && action === "bundle" && method === "GET") {
+          const run = store.runRow(parse(id, key))
+          const files = store.artifactFiles(run.id)
+          if (!files.length) throw new HttpError(404, "No downloadable artifacts.")
+          const zip = new ZipFile()
+          for (const file of files) {
+            const path = await artifactPath(run.directory, file.relative)
+            zip.addFile(path, file.relative, { compress: file.kind !== "png" })
+          }
+          response.setHeader("Content-Type", "application/zip")
+          response.setHeader("Content-Disposition", asciiAttachment(`catchapage-${run.id}.zip`))
+          const stream = pipeline(zip.outputStream, response)
+          zip.on("error", (error) => (zip.outputStream as Readable).destroy(error))
+          zip.end()
+          await stream
+          return
+        }
+      }
+      throw new HttpError(404, "Request not found.")
+    } catch (error) {
+      if (response.headersSent || response.destroyed) {
+        response.destroy()
+        return
+      }
+      if (!(error instanceof HttpError)) console.error(error)
+      json(
+        response,
+        {
+          error:
+            error instanceof HttpError
+              ? error.message
+              : "The local operation could not be completed.",
+        },
+        error instanceof HttpError ? error.status : 500,
+      )
+    }
+  })
+
+  try {
+    server.listen(options.port, "127.0.0.1")
+    await once(server, "listening")
+  } catch (error) {
+    store.close()
+    throw error
+  }
+  origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  server.once("close", () => store.close())
+  if (store.hasWork()) wakeWorker()
+  return { server, link: `${origin}/#access=${launchSecret}` }
+}

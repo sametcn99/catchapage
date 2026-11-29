@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    uses: ./.github/workflows/checks.yml
+
+  publish:
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - name: Verify the release tag
+        run: |
+          bun -e 'const {version} = await Bun.file("package.json").json(); if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version) || process.env.GITHUB_REF_NAME !== `v${version}`) throw new Error("Tag and package version must match.");'
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+      - name: Package the prebuilt app
+        run: |
+          archive="catchapage-${GITHUB_REF_NAME}.zip"
+          python3 -m zipfile -c "$archive" dist package.json bun.lock bunfig.toml README.md LICENSE docs
+          python3 -m zipfile -t "$archive"
+          sha256sum "$archive" > SHA256SUMS
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "catchapage-${GITHUB_REF_NAME}.zip" SHA256SUMS \
+            --verify-tag --title "Catchapage $GITHUB_REF_NAME" --generate-notes --latest \
+            --notes "Download the prebuilt ZIP, extract it, and follow the release installation steps in the bundled README."
