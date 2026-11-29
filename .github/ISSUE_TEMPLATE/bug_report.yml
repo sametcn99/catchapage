@@ -1,0 +1,44 @@
+name: Bug report
+description: Report a reproducible problem in Catchapage.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a security vulnerability, use [private vulnerability reporting](https://github.com/sametcn99/catchapage/security/advisories/new).
+  - type: input
+    id: version
+    attributes:
+      label: Catchapage version
+      placeholder: v1.0.0 or a commit SHA
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating system
+      options:
+        - Linux
+        - Windows
+        - macOS
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Describe the smallest setup that reproduces the issue. Include the Bun version if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Expected and actual behavior
+      description: Describe what you expected and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Logs or screenshots
+      description: Remove credentials, private URLs, and sensitive capture data before attaching files.

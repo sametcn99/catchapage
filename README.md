@@ -98,3 +98,11 @@ The native test requires a signed-in user session and a built app. It uses its o
 To verify automatic startup at sign-in, enable a future schedule, sign out, sign back in, and leave the web server closed until the scheduled time passes. Reopen the app and check the run history.
 
 Refresh the README screenshots with synthetic data by running `bun run screenshots` from a source checkout after installing Chromium. The script uses a temporary workspace.
+
+## Community
+
+See the [contribution guide](CONTRIBUTING.md) for development and testing. Report vulnerabilities through the [security policy](SECURITY.md).
+
+## License
+
+Catchapage is available under the [MIT License](LICENSE).

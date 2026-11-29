@@ -1,0 +1,22 @@
+name: Feature request
+description: Suggest an improvement to the capture, scheduling, or review workflow.
+body:
+  - type: textarea
+    id: workflow
+    attributes:
+      label: Use case
+      description: What are you trying to do with Catchapage?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe what would make the workflow easier.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Include any platform details, examples, or workarounds that help explain the request.
