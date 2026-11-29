@@ -67,6 +67,12 @@ Change the output directory in **Settings**. Each queued capture keeps a copy of
 
 Logs and result metadata mask URL query and fragment values. Captured content in PNG, HTML, and MHTML can still contain sensitive page data. The app previews HTML as source. Download the MHTML and open it in a Chromium-based browser to view the archived page offline.
 
+### Block ads and trackers
+
+In **Capture profiles → Advanced network**, turn on **Use uBlock Origin Lite** and save the profile. The switch applies to new manual and scheduled captures. Catchapage downloads and verifies the [official uBlock Origin Lite extension](https://github.com/uBlockOrigin/uBOL-home) on the first enabled run. Subsequent runs reuse the locally cached package.
+
+The extension uses Complete mode and enables up to Chromium's limit of 50 bundled filter lists. Catchapage prioritizes default and global lists, followed by regional lists that match the device's language. During setup it splits large cosmetic rules so Chromium can apply all their selectors. The capture log and manifest record the applied filter settings.
+
 ## Schedule background captures
 
 In **Schedules**, create a one-time, daily, weekly, or interval capture. On first activation, Catchapage registers with the user's systemd manager on Linux, Task Scheduler on Windows, or launchd on macOS. The background process continues after you close the browser and web server, while your operating system session remains signed in. Times missed during sleep or while signed out are skipped.

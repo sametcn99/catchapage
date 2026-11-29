@@ -396,6 +396,24 @@ function ProfileForm({
       </section>
       <section className="card form-section">
         <h2>Advanced network</h2>
+        <label className="check">
+          <input
+            type="checkbox"
+            aria-describedby="content-blocking-help"
+            checked={profile.capture.contentBlocking ?? false}
+            onChange={(event) =>
+              setProfile({
+                ...profile,
+                capture: { ...profile.capture, contentBlocking: event.target.checked },
+              })
+            }
+          />
+          Use uBlock Origin Lite
+        </label>
+        <small id="content-blocking-help">
+          Block ads and trackers during manual and scheduled captures. The first enabled capture
+          downloads the extension. Chromium allows up to 50 filter lists.
+        </small>
         <label>
           DNS
           <select

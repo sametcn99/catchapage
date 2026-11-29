@@ -15,7 +15,7 @@ import { WorkerService } from "../src/server/platform.js"
 import { fixture, until } from "./fixtures.js"
 import { mainFile, web } from "./web-fixture.js"
 
-test("native user service runs offline, recovers after a crash, honours cancellation, and skips missed runs", async () => {
+test("native user service applies scheduled filtering with the app closed, recovers, cancels, and skips missed runs", async () => {
   const root = await mkdtemp(join(tmpdir(), "catchapage-native-"))
   const service = new WorkerService(root, mainFile)
   const site = await fixture((request, response) => {
@@ -49,11 +49,20 @@ test("native user service runs offline, recovers after a crash, honours cancella
         { path, method, data },
       )
     }
-    const profile = await request<{ id: string }>("/profiles", "POST", {
-      ...defaultProfile,
-      devices: ["desktop"],
-      capture: { ...defaultProfile.capture, concurrency: 1, readyMs: 20000 },
-    })
+    await page.getByRole("link", { name: "Create profile", exact: true }).click()
+    await page.getByLabel("Tablet", { exact: true }).uncheck()
+    await page.getByLabel("Phone", { exact: true }).uncheck()
+    const blocking = page.getByLabel("Use uBlock Origin Lite")
+    assert.equal(await blocking.isChecked(), false)
+    await blocking.check()
+    const profileSave = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/api/profiles") && response.request().method() === "POST",
+    )
+    await page.getByRole("button", { name: "Save profile" }).click()
+    const profileResponse = await profileSave
+    assert.ok(profileResponse.ok())
+    const profile = (await profileResponse.json()) as { id: string }
     const list = await request<{ id: string }>("/lists", "POST", {
       name: "Native URL",
       entries: [{ url: site.url }],
@@ -85,7 +94,7 @@ test("native user service runs offline, recovers after a crash, honours cancella
           database
             .runs({ sort: "createdAt", ascending: false, page: 1, size: 10 })
             .rows.some((run) => run.status === "success" && run.source === "scheduled"),
-        30000,
+        90000,
       )
     } finally {
       database.close()
@@ -98,10 +107,22 @@ test("native user service runs offline, recovers after a crash, honours cancella
     const jobs = await request<{ rows: Run[] }>("/runs?source=scheduled")
     assert.equal(jobs.rows.length, 1)
     assert.equal(jobs.rows[0].status, "success")
+    const scheduled = await request<RunDetail>(`/runs/${jobs.rows[0].id}`)
+    const filtering = scheduled.captures[0].profile?.contentBlocking as {
+      mode: string
+      enabledRulesets: string[]
+    }
+    assert.equal(filtering.mode, "Complete")
+    assert.equal(filtering.enabledRulesets.length, 50)
     assert.equal((await request<Background>("/background")).status, "running")
     const history = await request<ScheduleItem[]>("/schedules")
     assert.equal(history[0].history[0].runId, jobs.rows[0].id)
     assert.equal(history[0].nextAt, null)
+    await request(`/profiles/${profile.id}`, "PUT", {
+      ...defaultProfile,
+      devices: ["desktop"],
+      capture: { ...defaultProfile.capture, concurrency: 1, readyMs: 20000 },
+    })
 
     const waiting = await request<{ id: string }>("/lists", "POST", {
       name: "Crash fixture",
@@ -182,4 +203,4 @@ test("native user service runs offline, recovers after a crash, honours cancella
     await site.close()
     await rm(root, { recursive: true, force: true })
   }
-}, 150000)
+}, 200000)

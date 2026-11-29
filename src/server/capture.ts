@@ -3,7 +3,6 @@ import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/p
 import { basename, dirname, join } from "node:path"
 import { setTimeout as wait } from "node:timers/promises"
 import {
-  type Browser,
   type BrowserContext,
   type BrowserContextOptions,
   type Page,
@@ -21,12 +20,22 @@ import {
   displayUrl,
 } from "../model.js"
 import { type ArchivedFont, makeOfflineArchive } from "./archive.js"
+import {
+  type CaptureContext,
+  openFilteredContext,
+  prepareContentBlocking,
+} from "./content-blocking.js"
 import { captureProxy } from "./network.js"
 import type { ArtifactFile, Snapshot, Store } from "./store.js"
 
 type Result = Omit<Capture, "id" | "device" | "url" | "artifacts">
 type Published = { result: Result; files: ArtifactFile[] }
 type Log = (stage: string, message: string, capture?: string) => void
+type OpenContext = (
+  options: BrowserContextOptions,
+  timeout: number,
+  signal: AbortSignal,
+) => Promise<CaptureContext>
 
 export function contextOptions(device: Device, profile: Profile): BrowserContextOptions {
   const input = profile.options[device]
@@ -151,7 +160,7 @@ async function ready(page: Page, entry: UrlEntry, timeout: number) {
 }
 
 async function captureVariant(
-  browser: Browser,
+  openContext: OpenContext,
   snapshot: Snapshot,
   entry: UrlEntry,
   device: Device,
@@ -175,6 +184,7 @@ async function captureVariant(
     profile: null,
   }
   let context: BrowserContext | undefined
+  let cleanupContext: CaptureContext["cleanup"]
   let staging: string | undefined
   const files: ArtifactFile[] = []
   const abort = () => {
@@ -186,8 +196,24 @@ async function captureVariant(
     bounded.throwIfAborted()
     const options = contextOptions(device, snapshot.profile)
     result.profile = { engine: "chromium", ...options }
-    context = await browser.newContext(options)
+    if (snapshot.profile.capture.contentBlocking) result.stage = "content-blocking"
+    const opened = await openContext(
+      options,
+      Math.max(1, snapshot.profile.capture.totalMs - (Date.now() - start)),
+      bounded,
+    )
+    context = opened.context
+    cleanupContext = opened.cleanup
     bounded.throwIfAborted()
+    if (opened.contentBlocking) {
+      result.profile.contentBlocking = opened.contentBlocking
+      const { enabledRulesets, skippedRulesets } = opened.contentBlocking
+      log(
+        "content-blocking",
+        `uBlock Origin Lite Complete mode enabled ${enabledRulesets.length} filter lists. ${skippedRulesets.length} lists exceeded Chromium's limits.`,
+      )
+    }
+    result.stage = "context"
     const page = await context.newPage()
     const fonts = new Map<string, Promise<ArchivedFont[]>>()
     if (snapshot.profile.capture.archive) {
@@ -316,6 +342,7 @@ async function captureVariant(
   } finally {
     bounded.removeEventListener("abort", abort)
     if (context) await context.close().catch((error) => log("cleanup", String(error)))
+    await cleanupContext?.().catch((error) => log("cleanup", String(error)))
     if (staging)
       await rm(staging, { recursive: true, force: true }).catch((error) =>
         log("cleanup", String(error)),
@@ -333,10 +360,31 @@ export async function executeCapture(store: Store, runId: string, log: Log, sign
   signal.throwIfAborted()
   const proxy = await captureProxy(snapshot.profile.network)
   try {
-    const browser = await chromium.launch(
-      proxy ? { proxy: { server: proxy.url, bypass: "<-loopback>" } } : {},
-    )
+    const launchOptions = proxy ? { proxy: { server: proxy.url, bypass: "<-loopback>" } } : {}
+    const blocking = snapshot.profile.capture.contentBlocking
+    const browser = blocking ? undefined : await chromium.launch(launchOptions)
     try {
+      let openContext: OpenContext
+      if (browser) {
+        openContext = async (options) => ({ context: await browser.newContext(options) })
+      } else {
+        const prepared = await prepareContentBlocking(store.dataDir, signal).then(
+          (directory) => ({ directory } as const),
+          (error: unknown) => ({ error } as const),
+        )
+        signal.throwIfAborted()
+        openContext = async (options, timeout, bounded) => {
+          if ("error" in prepared) {
+            throw new Error(`Could not prepare uBlock Origin Lite. ${String(prepared.error)}`)
+          }
+          return openFilteredContext(
+            prepared.directory,
+            { ...options, ...launchOptions },
+            timeout,
+            bounded,
+          )
+        }
+      }
       const captures = store.captures(runId)
       let index = 0
       const lanes = Array.from(
@@ -347,7 +395,7 @@ export async function executeCapture(store: Store, runId: string, log: Log, sign
             const entry = snapshot.list.entries[variant.entryIndex]
             store.startCapture(variant.id, token)
             const { result, files } = await captureVariant(
-              browser,
+              openContext,
               snapshot,
               entry,
               variant.device,
@@ -367,7 +415,7 @@ export async function executeCapture(store: Store, runId: string, log: Log, sign
       const failed = outcomes.find((outcome) => outcome.status === "rejected")
       if (failed?.status === "rejected") throw failed.reason
     } finally {
-      await browser.close()
+      await browser?.close()
     }
   } finally {
     await proxy?.close()

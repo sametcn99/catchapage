@@ -73,6 +73,7 @@ export const profileSchema = z.object({
     retries: z.number().int().min(0).max(4),
     archive: z.boolean(),
     pageLogs: z.boolean(),
+    contentBlocking: z.boolean().default(false),
   }),
   network: z
     .object({
@@ -103,6 +104,7 @@ export const defaultProfile: Profile = {
     retries: 1,
     archive: false,
     pageLogs: false,
+    contentBlocking: false,
   },
   network: { dnsMode: "system", dns: [], hosts: [] },
 }

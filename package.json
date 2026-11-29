@@ -1,6 +1,6 @@
 {
   "name": "catchapage",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -18,13 +18,14 @@
     "start": "bun --no-env-file dist/server/main.js",
     "typecheck": "bun --bun tsc -p tsconfig.tests.json && bun --bun tsc -p tsconfig.json",
     "lint": "bun --bun biome lint src tests scripts",
-    "test": "bun test ./tests/capture.test.ts ./tests/schedule.test.ts ./tests/recovery.test.ts ./tests/archive.test.ts ./tests/updates.test.ts",
+    "test": "bun test ./tests/capture.test.ts ./tests/content-blocking.test.ts ./tests/schedule.test.ts ./tests/recovery.test.ts ./tests/archive.test.ts ./tests/updates.test.ts",
     "test:e2e": "bun run build && bun test ./tests/app.e2e.test.ts ./tests/api.e2e.test.ts",
     "test:native": "bun run build && bun test ./tests/background.native.test.ts"
   },
   "dependencies": {
     "@fontsource-variable/inter": "^5.3.0",
     "@js-temporal/polyfill": "^0.5.1",
+    "fflate": "^0.8.3",
     "lucide-react": "^1.84.0",
     "playwright": "^1.65.1",
     "react": "^19.3.1",
