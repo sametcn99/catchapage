@@ -28,8 +28,39 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun run lint
-      - if: runner.os == 'Linux'
-        run: bun --bun playwright install --with-deps chromium
+      - name: Install sandboxed Chromium on Linux
+        if: runner.os == 'Linux'
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: /opt/catchapage-playwright
+        run: |
+          sudo install -d -o "$(id -u)" -g "$(id -g)" "$PLAYWRIGHT_BROWSERS_PATH"
+          bun --bun playwright install --with-deps chromium
+          sudo chown -R root:root "$PLAYWRIGHT_BROWSERS_PATH"
+          sudo chmod -R go-w "$PLAYWRIGHT_BROWSERS_PATH"
+
+          restriction=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [[ -r "$restriction" && "$(cat "$restriction")" == 1 ]]; then
+            browser=$(bun -e 'import { chromium } from "playwright"; process.stdout.write(chromium.executablePath())')
+            shell=$(find "$PLAYWRIGHT_BROWSERS_PATH" -type f -name chrome-headless-shell -print -quit)
+            test -x "$browser"
+            test -x "$shell"
+
+            profile=$(mktemp)
+            cat > "$profile" <<EOF
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile catchapage-ci-chromium "$browser" flags=(unconfined) {
+            userns,
+          }
+
+          profile catchapage-ci-headless-shell "$shell" flags=(unconfined) {
+            userns,
+          }
+          EOF
+            sudo apparmor_parser -r "$profile"
+          fi
+          printf 'PLAYWRIGHT_BROWSERS_PATH=%s\n' "$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
       - if: runner.os != 'Linux'
         run: bun --bun playwright install chromium
       - run: bun run test
