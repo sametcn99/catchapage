@@ -199,6 +199,28 @@ test("separate servers share a single worker queue, preserve output settings and
     const source = await one(`/runs/${fast}/files/${html.id}`)
     assert.match(source.headers.get("content-type") ?? "", /^text\/plain/)
     assert.match(await source.text(), /Page \/fast/)
+    const filePath = `/api/runs/${fast}/files/${html.id}`
+    const ticket = await expectResponse<{ url: string }>(
+      await one("/download-ticket", "POST", { path: filePath }),
+      200,
+    )
+    assert.equal((await fetch(second.origin + ticket.url)).status, 401)
+    const download = await fetch(first.origin + ticket.url)
+    assert.equal(download.status, 200)
+    assert.match(download.headers.get("content-disposition") ?? "", /^attachment/)
+    await download.arrayBuffer()
+    assert.equal((await fetch(first.origin + ticket.url)).status, 401)
+    const launchToken = new URLSearchParams(new URL(first.link).hash.slice(1)).get("access")
+    assert.equal(
+      (
+        await fetch(`${first.origin}/api/session`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: first.origin },
+          body: JSON.stringify({ token: launchToken }),
+        })
+      ).status,
+      401,
+    )
     const folder = store.runRow(fast).directory
     assert.ok(folder)
     const manifest = JSON.parse(await readFile(join(folder, "manifest.json"), "utf8"))

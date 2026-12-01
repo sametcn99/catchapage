@@ -5,8 +5,9 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "bun:test"
-import { type Profile, type UrlEntry, defaultProfile } from "../src/model.js"
+import { type Profile, type UrlEntry, defaultProfile, profileSchema } from "../src/model.js"
 import { contextOptions, executeCapture } from "../src/server/capture.js"
+import { captureProxy, publicAddress } from "../src/server/network.js"
 import { Store } from "../src/server/store.js"
 import { fixture, until } from "./fixtures.js"
 
@@ -206,6 +207,151 @@ test("Chromium uses custom DNS, applies host mappings, and reports an unresolved
     await rm(folder, { recursive: true, force: true })
   }
 }, 20000)
+
+test("scheduled Chromium captures proxy pages and subresources and fail when the proxy closes", async () => {
+  let visits = 0
+  const site = await fixture((request, response) => {
+    visits++
+    if (request.url === "/asset.js") {
+      response.setHeader("Content-Type", "text/javascript")
+      response.end('document.querySelector("main").className = "ready"')
+      return
+    }
+    response.setHeader("Content-Type", "text/html")
+    response.end(
+      `<main>Proxied page</main><script src="http://assets.proxy-capture.test:${site.port}/asset.js"></script>`,
+    )
+  })
+  const folder = await mkdtemp(join(tmpdir(), "catchapage-proxied-"))
+  const store = new Store(folder)
+  try {
+    const proxy = await captureProxy({
+      ...defaultProfile.network,
+      hosts: ["page.proxy-capture.test", "assets.proxy-capture.test"].map((from) => ({
+        from,
+        to: "127.0.0.1",
+      })),
+    })
+    assert.ok(proxy)
+    const base = Date.parse("2026-11-10T00:00:00Z")
+    const scheduledRun = async (minutes: number) => {
+      const now = base + minutes * 60000
+      store.planDue(now, now)
+      const run = store.claim("worker")
+      assert.ok(run?.directory)
+      await mkdir(run.directory, { recursive: true })
+      await executeCapture(store, run.id, () => {}, new AbortController().signal)
+      store.finishRun(run.id)
+      const detail = store.runDetail(run.id)
+      assert.equal(detail.source, "scheduled")
+      return detail
+    }
+    try {
+      const profile = store.save(
+        "profiles",
+        profileSchema.parse({
+          ...defaultProfile,
+          devices: ["desktop"],
+          capture: { ...defaultProfile.capture, retries: 0, navigationMs: 3000, settleMs: 0 },
+          network: { socksProxy: proxy.url, direct: defaultProfile.network },
+        }),
+      )
+      const list = store.save("lists", {
+        name: "Proxy fixture",
+        entries: [
+          entry(`http://page.proxy-capture.test:${site.port}/`, ".ready"),
+          entry(site.url, ".ready"),
+        ],
+      })
+      store.saveSchedule(
+        {
+          name: "Proxy schedule",
+          enabled: true,
+          timezone: "UTC",
+          profileId: profile.id,
+          listId: list.id,
+          rule: { type: "interval", every: 1, unit: "minute" },
+        },
+        undefined,
+        base,
+      )
+      assert.ok(store.acquire("worker", false, () => false))
+      const run = await scheduledRun(1)
+      assert.equal(run.status, "success", JSON.stringify(run))
+      assert.ok(visits >= 4)
+    } finally {
+      await proxy.close()
+    }
+    const visitsBeforeFailure = visits
+    const failed = await scheduledRun(2)
+    assert.equal(failed.status, "failed", JSON.stringify(failed))
+    for (const capture of failed.captures) {
+      assert.equal(capture.stage, "navigation")
+      assert.match(capture.error ?? "", /ERR_PROXY_CONNECTION_FAILED/)
+      assert.deepEqual(capture.artifacts, [])
+    }
+    assert.equal(visits, visitsBeforeFailure)
+  } finally {
+    store.close()
+    await site.close()
+    await rm(folder, { recursive: true, force: true })
+  }
+}, 20000)
+
+test("network policy permits configured targets and keeps unrelated resources outside the capture", async () => {
+  for (const ip of [
+    "127.0.0.1",
+    "10.1.2.3",
+    "169.254.1.2",
+    "::1",
+    "::ffff:127.0.0.1",
+    "fd00::1",
+    "fe80::1",
+    "2001:db8::1",
+  ]) {
+    assert.equal(publicAddress(ip), false, ip)
+  }
+  for (const ip of ["8.8.8.8", "2606:4700:4700::1111"]) assert.equal(publicAddress(ip), true, ip)
+  let excluded = 0
+  const unlisted = await fixture((_request, response) => {
+    excluded++
+    response.end("Unlisted resource")
+  })
+  const allowed = await fixture((_request, response) => {
+    response.setHeader("Content-Type", "text/html")
+    response.end(`<h1>Trusted fixture</h1><img src="${unlisted.url}/image">`)
+  })
+  const folder = await mkdtemp(join(tmpdir(), "catchapage-policy-"))
+  const store = new Store(folder)
+  try {
+    const profile = store.save(
+      "profiles",
+      profileSchema.parse({
+        ...defaultProfile,
+        devices: ["desktop"],
+        network: {
+          policy: { access: "trusted", httpsOnly: false, targets: [allowed.url] },
+          saved: defaultProfile.network,
+        },
+      }),
+    )
+    const list = store.save("lists", { name: "Trusted network", entries: [entry(allowed.url)] })
+    const id = store.enqueue(profile.id, list.id)
+    assert.ok(store.acquire("policy-worker", false, () => false))
+    const run = store.claim("policy-worker")
+    assert.ok(run?.directory)
+    await mkdir(run.directory, { recursive: true })
+    await executeCapture(store, id, () => {}, new AbortController().signal)
+    store.finishRun(id)
+    assert.equal(store.runDetail(id).status, "success")
+    assert.equal(excluded, 0)
+  } finally {
+    store.close()
+    await allowed.close()
+    await unlisted.close()
+    await rm(folder, { recursive: true, force: true })
+  }
+}, 15000)
 
 test("capture waits until the ready element and hidden loader conditions hold together", async () => {
   const site = await fixture((_request, response) => {

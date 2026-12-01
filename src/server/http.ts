@@ -11,9 +11,17 @@ import { pipeline } from "node:stream/promises"
 import { devices as playwrightDevices } from "playwright"
 import { ZipFile } from "yazl"
 import { z } from "zod"
-import { devices, listSchema, profileSchema, scheduleSchema, statuses } from "../model.js"
+import {
+  devices,
+  listSchema,
+  privacySettingsSchema,
+  profileSchema,
+  scheduleSchema,
+  statuses,
+} from "../model.js"
+import { prepareContentBlocking } from "./content-blocking.js"
 import { localInstant } from "./schedule.js"
-import { validateNetwork } from "./network.js"
+import { trustedTargets, validateNetwork } from "./network.js"
 import { pidIsDead, registrationError, WorkerService } from "./platform.js"
 import { HttpError, LEASE_MS, Store } from "./store.js"
 import { createUpdateChecker } from "./updates.js"
@@ -30,7 +38,10 @@ const profilePayload = profileSchema.superRefine((profile, context) => {
     }
   }
   try {
-    validateNetwork(profile.network)
+    const network = "policy" in profile.network ? profile.network.saved : profile.network
+    validateNetwork("socksProxy" in network ? network.direct : network)
+    if ("policy" in profile.network && profile.network.policy.access === "trusted")
+      trustedTargets(profile.network.policy.targets)
   } catch (error) {
     context.addIssue({
       code: "custom",
@@ -162,9 +173,11 @@ export async function serve(options: WebOptions) {
   const store = new Store(options.dataDir)
   const service = new WorkerService(options.dataDir, options.entry)
   const checkUpdates = createUpdateChecker()
-  const launchSecret = randomBytes(32).toString("hex")
-  // Each server instance uses its own bootstrap secret and cookie. Persistent state lives only in SQLite.
+  let launchSecret = randomBytes(32).toString("hex")
+  const launchExpires = Date.now() + 5 * 60000
   const session = randomBytes(32).toString("hex")
+  let sessionExpires = 0
+  const downloads = new Map<string, { pathname: string; search: string; expires: number }>()
   let origin = ""
   let installing: Promise<void> | undefined
 
@@ -199,7 +212,7 @@ export async function serve(options: WebOptions) {
     response.setHeader("Cache-Control", "no-store")
     response.setHeader(
       "Content-Security-Policy",
-      "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'",
+      "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'",
     )
     try {
       if (!origin || request.headers.host !== new URL(origin).host)
@@ -231,25 +244,56 @@ export async function serve(options: WebOptions) {
       const [, resource, key, action, fileKey] = parts
       if (resource === "session" && method === "POST") {
         const { token } = parse(z.object({ token: z.string() }), await body(request))
-        if (!safeEqual(token, launchSecret)) throw new HttpError(401, "Invalid launch token.")
-        response.setHeader("Set-Cookie", `catchapage=${session}; HttpOnly; SameSite=Strict; Path=/`)
-        json(response, { ok: true })
+        if (!launchSecret || Date.now() >= launchExpires || !safeEqual(token, launchSecret))
+          throw new HttpError(401, "The launch link has expired or has already been used.")
+        launchSecret = ""
+        sessionExpires = Date.now() + store.settings().sessionMinutes * 60000
+        json(response, { token: session })
         return
       }
-      const cookie =
-        request.headers.cookie
-          ?.split(";")
-          .map((value) => value.trim())
-          .find((value) => value.startsWith("catchapage="))
-          ?.slice("catchapage=".length) ?? ""
-      if (!safeEqual(cookie, session))
+      const ticketId = method === "GET" ? url.searchParams.get("ticket") : null
+      const ticket = ticketId ? downloads.get(ticketId) : undefined
+      if (ticketId && ticket && ticket.expires > Date.now() && url.pathname === ticket.pathname) {
+        downloads.delete(ticketId)
+        url.search = ticket.search
+      } else if (
+        Date.now() >= sessionExpires ||
+        !safeEqual(request.headers.authorization ?? "", `Bearer ${session}`)
+      ) {
         throw new HttpError(401, "Reopen the application with bun start.")
+      }
+
+      if (resource === "download-ticket" && method === "POST") {
+        const { path } = parse(z.object({ path: z.string().max(250) }), await body(request))
+        const file = new URL(path, origin)
+        if (
+          file.origin !== origin ||
+          file.hash ||
+          !/^\/api\/runs\/[a-f0-9-]{36}\/(?:bundle|files\/[a-f0-9-]{36}(?:-log|-manifest)?)$/.test(
+            file.pathname,
+          )
+        )
+          throw new HttpError(400, "Invalid download path.")
+        for (const [token, pending] of downloads) {
+          if (pending.expires <= Date.now()) downloads.delete(token)
+        }
+        if (downloads.size >= 100) throw new HttpError(429, "Too many pending downloads.")
+        const token = randomBytes(32).toString("hex")
+        downloads.set(token, {
+          pathname: file.pathname,
+          search: "?download",
+          expires: Math.min(Date.now() + 60000, sessionExpires),
+        })
+        json(response, { url: `${file.pathname}?ticket=${token}` })
+        return
+      }
 
       if (resource === "catalog" && !key && method === "GET") {
         json(response, {
           profiles: store.entities("profiles"),
           lists: store.entities("lists"),
           settings: store.settings(),
+          platform: process.platform,
           descriptors: Object.keys(playwrightDevices).sort(),
         })
         return
@@ -285,6 +329,20 @@ export async function serve(options: WebOptions) {
           )
         }
         json(response, store.setOutputRoot(path))
+        return
+      }
+      if (resource === "settings" && key === "privacy" && method === "PUT") {
+        const privacy = parse(privacySettingsSchema, await body(request))
+        const previous = store.settings()
+        const settings = store.setPrivacySettings(privacy)
+        if (privacy.sessionMinutes !== previous.sessionMinutes)
+          sessionExpires = Date.now() + privacy.sessionMinutes * 60000
+        json(response, settings)
+        return
+      }
+      if (resource === "settings" && key === "extension" && method === "POST") {
+        await prepareContentBlocking(options.dataDir, AbortSignal.timeout(60000))
+        json(response, { ready: true })
         return
       }
       if (resource === "background") {
@@ -334,7 +392,11 @@ export async function serve(options: WebOptions) {
         }
       }
       if (resource === "updates" && !key && method === "GET") {
-        json(response, await checkUpdates(url.searchParams.get("refresh") === "1"))
+        const manual = url.searchParams.get("refresh") === "1"
+        json(
+          response,
+          manual || store.settings().automaticUpdates ? await checkUpdates(manual) : null,
+        )
         return
       }
       if (resource === "overview" && !key && method === "GET") {
@@ -356,6 +418,12 @@ export async function serve(options: WebOptions) {
         }
         if (key && !action && method === "GET") {
           json(response, store.runDetail(parse(id, key)))
+          return
+        }
+        if (key && !action && method === "DELETE") {
+          store.requestRunDeletion(parse(id, key))
+          wakeWorker()
+          json(response, { ok: true })
           return
         }
         if (key && action === "cancel" && method === "POST") {
@@ -423,6 +491,6 @@ export async function serve(options: WebOptions) {
   }
   origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
   server.once("close", () => store.close())
-  if (store.hasWork()) wakeWorker()
+  if (store.hasWork() || store.hasMaintenance()) wakeWorker()
   return { server, link: `${origin}/#access=${launchSecret}` }
 }

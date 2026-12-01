@@ -1,11 +1,12 @@
 import assert from "node:assert/strict"
-import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises"
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "bun:test"
 import { type Profile, defaultProfile, profileSchema } from "../src/model.js"
 import { executeCapture } from "../src/server/capture.js"
-import { selectRulesets } from "../src/server/content-blocking.js"
+import { prepareContentBlocking, selectRulesets } from "../src/server/content-blocking.js"
+import { captureProxy } from "../src/server/network.js"
 import { Store } from "../src/server/store.js"
 import { fixture } from "./fixtures.js"
 
@@ -56,8 +57,9 @@ test("official uBlock Origin Lite blocks fixture ads while preserving page conte
   })
   const root = await mkdtemp(join(tmpdir(), "catchapage-content-blocking-"))
   const store = new Store(root)
+  let proxy: Awaited<ReturnType<typeof captureProxy>> = null
   try {
-    const spec: Profile = {
+    const spec = {
       ...defaultProfile,
       devices: ["desktop", "mobile"],
       options: {
@@ -78,7 +80,7 @@ test("official uBlock Origin Lite blocks fixture ads while preserving page conte
         settleMs: 0,
         concurrency: 2,
       },
-    }
+    } satisfies Profile
     const { contentBlocking: _filter, ...legacyCapture } = spec.capture
     const profile = store.save("profiles", { ...spec, capture: legacyCapture } as Profile)
     assert.equal(profileSchema.parse(profile).capture.contentBlocking, false)
@@ -88,10 +90,16 @@ test("official uBlock Origin Lite blocks fixture ads while preserving page conte
         { url: `http://news.example.test:${site.port}/`, readySelector: "", hideSelector: "" },
       ],
     })
+    proxy = await captureProxy(spec.network)
+    assert.ok(proxy)
     const before = store.enqueue(profile.id, list.id)
     store.save(
       "profiles",
-      { ...spec, capture: { ...spec.capture, contentBlocking: true } },
+      {
+        ...spec,
+        capture: { ...spec.capture, contentBlocking: true },
+        network: { socksProxy: proxy.url, direct: defaultProfile.network },
+      },
       profile.id,
     )
     assert.ok(store.acquire("worker", false, () => false))
@@ -162,6 +170,13 @@ test("official uBlock Origin Lite blocks fixture ads while preserving page conte
     const unpacked = await readdir(join(root, "extensions"))
     assert.equal(unpacked.length, 1)
     assert.match(unpacked[0], /^ublock-origin-lite-/)
+    const packageFile = join(root, "extensions", unpacked[0], "source.zip")
+    assert.ok((await stat(packageFile)).size > 0)
+    await writeFile(packageFile, "unverified fixture")
+    await assert.rejects(
+      prepareContentBlocking(root, new AbortController().signal, false),
+      /verified extension package is required/,
+    )
     await assert.rejects(stat(join(root, "extensions", unpacked[0], "_metadata")), {
       code: "ENOENT",
     })
@@ -173,6 +188,7 @@ test("official uBlock Origin Lite blocks fixture ads while preserving page conte
     assert.equal(adRequests, 4)
   } finally {
     store.close()
+    await proxy?.close()
     await site.close()
     await rm(root, { recursive: true, force: true, maxRetries: 3 })
   }

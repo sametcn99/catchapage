@@ -15,6 +15,54 @@ export type Catalog = {
   lists: Entity<UrlList>[]
   settings: Settings
   descriptors: string[]
+  platform?: string
+}
+
+const sessionKey = "catchapage-session"
+
+export function setSession(token: string) {
+  sessionStorage.setItem(sessionKey, token)
+}
+
+export function authenticatedFetch(path: string, options?: RequestInit) {
+  const headers = new Headers(options?.headers)
+  const token = sessionStorage.getItem(sessionKey)
+  if (token) headers.set("Authorization", `Bearer ${token}`)
+  return fetch(path, { ...options, headers, cache: "no-store", credentials: "omit" })
+}
+
+export function DownloadLink({
+  path,
+  className,
+  children,
+}: {
+  path: string
+  className: string
+  children: ReactNode
+}) {
+  const action = useAction()
+  return (
+    <>
+      <a
+        href={path}
+        className={className}
+        onClick={(event) => {
+          event.preventDefault()
+          if (action.busy) return
+          void action.run(async () => {
+            const { url } = await api<{ url: string }>("/download-ticket", "POST", { path })
+            const anchor = document.createElement("a")
+            anchor.href = url
+            anchor.download = ""
+            anchor.click()
+          })
+        }}
+      >
+        {children}
+      </a>
+      <ErrorBox>{action.error}</ErrorBox>
+    </>
+  )
 }
 
 export async function api<T>(
@@ -23,7 +71,7 @@ export async function api<T>(
   value?: unknown,
   signal?: AbortSignal,
 ): Promise<T> {
-  const response = await fetch(`/api${path}`, {
+  const response = await authenticatedFetch(`/api${path}`, {
     method,
     signal,
     cache: "no-store",

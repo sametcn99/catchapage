@@ -16,8 +16,11 @@ import {
   type DeviceOptions,
   type Entity,
   type Profile,
+  type NetworkPolicy,
+  type PrivacySettings,
   type UrlList,
   defaultProfile,
+  defaultStorage,
   deviceLabels,
   devices,
 } from "../model.js"
@@ -258,17 +261,55 @@ function ProfileForm({
   initial,
   descriptors,
   id,
+  platform,
 }: {
   initial: Profile
   descriptors: string[]
   id?: string
+  platform?: string
 }) {
   const [profile, setProfile] = useState<Profile>(() => structuredClone(initial))
-  const [hosts, setHosts] = useState(() =>
-    initial.network.hosts.map(({ from, to }) => `${from} ${to}`).join("\n"),
+  const initialPolicy = "policy" in initial.network ? initial.network.policy : undefined
+  const initialNetwork = "policy" in initial.network ? initial.network.saved : initial.network
+  const [access, setAccess] = useState<NetworkPolicy["access"] | "legacy">(
+    initialPolicy?.access ?? (id ? "legacy" : "public"),
   )
-  const [dns, setDns] = useState(() => initial.network.dns.join("\n"))
+  const [httpsOnly, setHttpsOnly] = useState(initialPolicy?.httpsOnly ?? true)
+  const [isolate, setIsolate] = useState(
+    initialPolicy?.access !== "proxy" && Boolean(initialPolicy?.isolate),
+  )
+  const [targets, setTargets] = useState(
+    initialPolicy?.access === "trusted" ? initialPolicy.targets.join("\n") : "",
+  )
+  const [resolver, setResolver] = useState(
+    initialPolicy?.access === "proxy"
+      ? initialPolicy.resolver
+      : "https://cloudflare-dns.com/dns-query",
+  )
+  const [checkUrl, setCheckUrl] = useState(
+    initialPolicy?.access === "proxy" ? initialPolicy.checkUrl : "",
+  )
+  const [ports, setPorts] = useState(
+    (initialPolicy && initialPolicy.access !== "trusted" ? initialPolicy.ports : undefined)?.join(
+      ", ",
+    ) ?? "80, 443",
+  )
+  const [storage, setStorage] = useState(initial.storage ?? defaultStorage)
+  const direct = "socksProxy" in initialNetwork ? initialNetwork.direct : initialNetwork
+  const [dnsMode, setDnsMode] = useState(direct.dnsMode)
+  const [hosts, setHosts] = useState(() =>
+    direct.hosts.map(({ from, to }) => `${from} ${to}`).join("\n"),
+  )
+  const [dns, setDns] = useState(() => direct.dns.join("\n"))
+  const [socksProxy, setSocksProxy] = useState(
+    initialPolicy?.access === "proxy"
+      ? initialPolicy.proxy
+      : "socksProxy" in initialNetwork
+        ? initialNetwork.socksProxy
+        : "",
+  )
   const action = useAction()
+  const proxyEnabled = access === "proxy" || (access === "legacy" && Boolean(socksProxy.trim()))
   function save(event: FormEvent) {
     event.preventDefault()
     void action.run(async () => {
@@ -282,16 +323,46 @@ function ProfileForm({
           throw new Error(`Enter a source and destination on host mapping line ${index + 1}.`)
         return { from: parts[0], to: parts[1] }
       })
-      const payload = {
-        ...profile,
-        network: {
-          ...profile.network,
-          dns: dns
-            .split(/[\n,]+/)
+      const directSettings = {
+        dnsMode,
+        dns: dns
+          .split(/[\n,]+/)
+          .map((line) => line.trim())
+          .filter(Boolean),
+        hosts: mappings,
+      }
+      const saved = socksProxy.trim()
+        ? { socksProxy: socksProxy.trim(), direct: directSettings }
+        : directSettings
+      const portList = ports
+        .split(/[\s,]+/)
+        .filter(Boolean)
+        .map(Number)
+      let policy: NetworkPolicy | undefined
+      if (access === "public") policy = { access, httpsOnly, isolate, ports: portList }
+      if (access === "trusted")
+        policy = {
+          access,
+          httpsOnly,
+          isolate,
+          targets: targets
+            .split(/\r?\n/)
             .map((line) => line.trim())
             .filter(Boolean),
-          hosts: mappings,
-        },
+        }
+      if (access === "proxy")
+        policy = {
+          access,
+          httpsOnly,
+          proxy: socksProxy.trim(),
+          resolver: resolver.trim(),
+          checkUrl: checkUrl.trim(),
+          ports: portList,
+        }
+      const payload = {
+        ...profile,
+        storage,
+        network: policy ? { policy, saved } : saved,
       }
       await api(id ? `/profiles/${id}` : "/profiles", id ? "PUT" : "POST", payload)
       navigate("/profiles")
@@ -411,31 +482,135 @@ function ProfileForm({
           Use uBlock Origin Lite
         </label>
         <small id="content-blocking-help">
-          Block ads and trackers during manual and scheduled captures. The first enabled capture
-          downloads the extension. Chromium allows up to 50 filter lists.
+          Block ads and trackers during captures. Install the verified package in Settings before
+          using it in proxy-only mode.
         </small>
         <label>
-          DNS
+          <span id="network-policy-label">Network access</span>
           <select
-            value={profile.network.dnsMode}
-            onChange={(event) =>
-              setProfile({
-                ...profile,
-                network: {
-                  ...profile.network,
-                  dnsMode: event.target.value as Profile["network"]["dnsMode"],
-                },
-              })
-            }
+            aria-labelledby="network-policy-label"
+            value={access}
+            onChange={(event) => setAccess(event.target.value as typeof access)}
+          >
+            <option value="public">Public internet</option>
+            <option value="trusted">Trusted destinations</option>
+            <option
+              value="proxy"
+              disabled={Boolean(platform && platform !== "linux" && access !== "proxy")}
+            >
+              Proxy-only isolation (Linux)
+            </option>
+            <option value="legacy">Existing network settings</option>
+          </select>
+        </label>
+        {access === "trusted" && (
+          <label>
+            Trusted origins
+            <textarea
+              rows={4}
+              required
+              value={targets}
+              onChange={(event) => setTargets(event.target.value)}
+              placeholder="https://example.test"
+            />
+            <small>
+              One HTTP or HTTPS origin per line. Include the port for nonstandard services and add
+              any required resource origins.
+            </small>
+          </label>
+        )}
+        {access !== "legacy" && (
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={httpsOnly}
+              onChange={(event) => setHttpsOnly(event.target.checked)}
+            />
+            Require HTTPS
+          </label>
+        )}
+        {(access === "public" || access === "trusted") && platform === "linux" && (
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={isolate}
+              onChange={(event) => setIsolate(event.target.checked)}
+            />
+            Isolate Chromium network and files
+          </label>
+        )}
+        {(access === "public" || access === "proxy") && (
+          <label>
+            Allowed destination ports
+            <input required value={ports} onChange={(event) => setPorts(event.target.value)} />
+            <small>Separate port numbers with commas.</small>
+          </label>
+        )}
+        {(access === "legacy" || access === "proxy") && (
+          <>
+            <label>
+              SOCKS5 proxy
+              <input
+                type="text"
+                required={access === "proxy"}
+                autoComplete="off"
+                spellCheck={false}
+                maxLength={500}
+                placeholder="socks5://127.0.0.1:1080"
+                aria-describedby="socks-proxy-help"
+                value={socksProxy}
+                onChange={(event) => setSocksProxy(event.target.value)}
+              />
+            </label>
+            <small id="socks-proxy-help">
+              Use a trusted SOCKS5 endpoint, ideally through an encrypted tunnel. Proxy-only
+              isolation requires Linux user namespaces.
+            </small>
+          </>
+        )}
+        {access === "proxy" && (
+          <>
+            <label>
+              DNS-over-HTTPS resolver
+              <input
+                type="url"
+                required
+                value={resolver}
+                onChange={(event) => setResolver(event.target.value)}
+              />
+              <small>Enter an HTTPS DNS JSON endpoint reachable through the proxy.</small>
+            </label>
+            <label>
+              Exit IP check URL
+              <input
+                type="url"
+                value={checkUrl}
+                onChange={(event) => setCheckUrl(event.target.value)}
+              />
+              <small>
+                Optional HTTPS endpoint you trust. Return a plain IP address or a JSON object with
+                an ip field. The run records its result and time.
+              </small>
+            </label>
+          </>
+        )}
+        <label>
+          <span id="profile-dns-label">DNS</span>
+          <select
+            aria-labelledby="profile-dns-label"
+            disabled={proxyEnabled}
+            value={dnsMode}
+            onChange={(event) => setDnsMode(event.target.value as typeof dnsMode)}
           >
             <option value="system">System DNS</option>
             <option value="custom">Custom DNS servers</option>
           </select>
         </label>
-        {profile.network.dnsMode === "custom" && (
+        {dnsMode === "custom" && (
           <label>
             DNS servers
             <textarea
+              disabled={proxyEnabled}
               rows={3}
               placeholder={"192.0.2.1\n2001:db8::1"}
               value={dns}
@@ -446,12 +621,62 @@ function ProfileForm({
         <label>
           Host mappings
           <textarea
+            disabled={proxyEnabled}
             rows={3}
             placeholder="example.test 127.0.0.1"
             value={hosts}
             onChange={(event) => setHosts(event.target.value)}
           />
           <small>Enter a source hostname and destination on each line, separated by a space.</small>
+        </label>
+      </section>
+      <section className="card form-section">
+        <h2>Output and retention</h2>
+        <label>
+          Retention in days
+          <input
+            type="number"
+            min={0}
+            max={3650}
+            required
+            value={storage.retentionDays}
+            onChange={(event) =>
+              setStorage({ ...storage, retentionDays: event.target.valueAsNumber })
+            }
+          />
+          <small>
+            Zero keeps completed runs until you remove their data. Applies to newly queued runs.
+          </small>
+        </label>
+        <label>
+          Page artifacts per run (MiB)
+          <input
+            type="number"
+            min={1}
+            max={2048}
+            required
+            value={storage.captureMiB}
+            onChange={(event) => setStorage({ ...storage, captureMiB: event.target.valueAsNumber })}
+          />
+        </label>
+        <label>
+          Log limit per run (KiB)
+          <input
+            type="number"
+            min={1}
+            max={16384}
+            required
+            value={storage.logKiB}
+            onChange={(event) => setStorage({ ...storage, logKiB: event.target.valueAsNumber })}
+          />
+        </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={storage.discardRunUrls}
+            onChange={(event) => setStorage({ ...storage, discardRunUrls: event.target.checked })}
+          />
+          Remove full URLs from completed run snapshots
         </label>
       </section>
       <ErrorBox>{action.error}</ErrorBox>
@@ -484,6 +709,7 @@ export function EditProfile({ id }: { id: string }) {
       {data && profile && (
         <ProfileForm
           initial={profile}
+          platform={data.platform}
           descriptors={data.descriptors}
           id={id === "new" ? undefined : id}
         />
@@ -705,6 +931,7 @@ export function SettingsPage({ updates }: { updates: ReactNode }) {
       <PageTitle title="Settings">Manage Catchapage’s local settings.</PageTitle>
       <ErrorBox>{error}</ErrorBox>
       {data && <OutputForm initial={data.settings.outputRoot} />}
+      {data && <PrivacyForm initial={data.settings} />}
       {updates}
       <section className="card helper-card">
         <div className="item-icon">
@@ -719,5 +946,91 @@ export function SettingsPage({ updates }: { updates: ReactNode }) {
         </Link>
       </section>
     </>
+  )
+}
+
+function PrivacyForm({ initial }: { initial: PrivacySettings }) {
+  const [settings, setSettings] = useState(initial)
+  const [message, setMessage] = useState("")
+  const action = useAction()
+  return (
+    <form
+      className="card form-section"
+      onSubmit={(event) => {
+        event.preventDefault()
+        void action.run(async () => {
+          await api("/settings/privacy", "PUT", settings)
+          setMessage("Security and privacy settings saved.")
+        })
+      }}
+    >
+      <h2>Security and privacy</h2>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={settings.automaticUpdates}
+          onChange={(event) => setSettings({ ...settings, automaticUpdates: event.target.checked })}
+        />{" "}
+        Check GitHub for updates automatically
+      </label>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={settings.allowExtensionDownload}
+          onChange={(event) =>
+            setSettings({ ...settings, allowExtensionDownload: event.target.checked })
+          }
+        />{" "}
+        Allow ordinary captures to download uBlock Origin Lite
+      </label>
+      <label>
+        Workspace artifact quota (MiB)
+        <input
+          type="number"
+          min={0}
+          max={1048576}
+          required
+          value={settings.diskQuotaMiB}
+          onChange={(event) =>
+            setSettings({ ...settings, diskQuotaMiB: event.target.valueAsNumber })
+          }
+        />
+        <small>Zero disables the quota. When full, new captures stop saving artifacts.</small>
+      </label>
+      <label>
+        Local session duration (minutes)
+        <input
+          type="number"
+          min={15}
+          max={1440}
+          required
+          value={settings.sessionMinutes}
+          onChange={(event) =>
+            setSettings({ ...settings, sessionMinutes: event.target.valueAsNumber })
+          }
+        />
+      </label>
+      <div className="form-actions">
+        <button
+          className="button secondary"
+          type="button"
+          disabled={action.busy}
+          onClick={() =>
+            void action.run(async () => {
+              await api("/settings/extension", "POST")
+              setMessage("Verified uBlock Origin Lite package is ready.")
+            })
+          }
+        >
+          Prepare uBlock Origin Lite
+        </button>
+        <button className="button primary" type="submit" disabled={action.busy}>
+          Save privacy settings
+        </button>
+      </div>
+      <small>The prepare action can contact GitHub using the application’s connection.</small>
+      <ErrorBox>{action.error}</ErrorBox>
+      <output>{message}</output>
+    </form>
   )
 }

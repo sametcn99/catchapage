@@ -67,11 +67,34 @@ Change the output directory in **Settings**. Each queued capture keeps a copy of
 
 Logs and result metadata mask URL query and fragment values. Captured content in PNG, HTML, and MHTML can still contain sensitive page data. The app previews HTML as source. Download the MHTML and open it in a Chromium-based browser to view the archived page offline.
 
+### Choose a network policy
+
+Under **Capture profiles → Advanced network**, choose the network access for a profile. Select that profile when scheduling or starting a capture. Chromium's own sandbox is required for every profile. After updating an installation with a running worker, select **Register again** in **Schedules** to restart it with the current policies.
+
+- **Public internet** limits browser connections to public IPv4 and IPv6 addresses on the configured ports. New profiles start here and require HTTPS. You can change the allowed ports or turn off the HTTPS restriction for a specific profile.
+- **Trusted destinations** limits connections to listed host and port pairs. Enter one HTTP or HTTPS origin per line, including any separately hosted resources. This mode supports explicitly listed private and loopback services.
+- **Proxy-only isolation** sends the browser through a private broker and the specified SOCKS5 endpoint. The broker resolves site names with the configured HTTPS DNS JSON resolver through that proxy, validates the results, and connects by numeric address. Enter an optional HTTPS exit-check URL you control that returns a plain IP or a JSON object with an `ip` field. The result and timestamp appear in run details. Use a trusted proxy reached through an encrypted tunnel or private network.
+- **Existing network settings** preserves direct connections, custom DNS and host mappings, and the original SOCKS5 routing for profiles using those settings.
+
+Linux provides network and filesystem isolation for proxy-only mode and as an opt-in for public and trusted policies. It needs unprivileged user namespaces, util-linux, iproute2, and either `pivot_root` or BusyBox. The browser then runs with a private filesystem and network namespace. Its only connection to the host is the run's policy broker. Unsupported or restricted hosts fail the isolated launch. Windows and macOS support the Chromium sandbox and broker policies with their native browser. Run the Linux application in a Linux VM if you need namespace isolation on those hosts.
+
+On Ubuntu with AppArmor user namespace restrictions, check the permissions of the **background service** as well as the terminal session. The worker needs permission to create user namespaces for the bundled Chromium and, for isolated profiles, the Linux namespace launcher. Ask the host administrator to use narrowly scoped service or executable policies with [Chromium's AppArmor guidance](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md), or use a Linux host that already permits the required namespaces.
+
+Proxy routing changes the exit IP. Personalized links, accounts, and browser fingerprints can still identify or link captures.
+
 ### Block ads and trackers
 
-In **Capture profiles → Advanced network**, turn on **Use uBlock Origin Lite** and save the profile. The switch applies to new manual and scheduled captures. Catchapage downloads and verifies the [official uBlock Origin Lite extension](https://github.com/uBlockOrigin/uBOL-home) on the first enabled run. Subsequent runs reuse the locally cached package.
+In **Capture profiles → Advanced network**, turn on **Use uBlock Origin Lite** and save the profile. Catchapage verifies the [official uBlock Origin Lite package](https://github.com/uBlockOrigin/uBOL-home) before each preparation and extracts it into a private temporary folder for Chromium. Use **Settings → Prepare uBlock Origin Lite** before a proxy-only capture that uses the extension. Ordinary captures can download the package when automatic downloads are enabled.
 
 The extension uses Complete mode and enables up to Chromium's limit of 50 bundled filter lists. Catchapage prioritizes default and global lists, followed by regional lists that match the device's language. During setup it splits large cosmetic rules so Chromium can apply all their selectors. The capture log and manifest record the applied filter settings.
+
+### Store and share captures
+
+Under **Output and retention** in a profile, set a retention period, the combined size limit for page artifacts per run, and the log size limit. Finished run snapshots drop the original URL entries by default. Saved URL lists remain available for future captures. Use **Settings → Security and privacy** to set a workspace artifact quota and control automatic GitHub update checks, ordinary extension downloads, and the local session duration. Automatic cleanup and **Delete run** remove records and their files through the worker.
+
+In a screenshot preview, select **Prepare for sharing**. Drag over sensitive regions or enter their pixel coordinates, review the masked preview, then select **Export for sharing**. The exported `capture.png` contains the rendered pixels with opaque masks. Raw HTML, MHTML, logs, source URLs and the original filenames stay out of this export.
+
+The local server uses a single-use launch link that expires in five minutes. The browser keeps its session credential in tab storage scoped to the local origin. When the session expires, restart the local web app for a fresh link.
 
 ## Schedule background captures
 
@@ -99,7 +122,7 @@ bun run test:native
 
 The unit and integration suite covers capture fixtures, queue and schedule state, MHTML handling, and recovery. For its line-coverage report, use `bun run test --coverage`. The browser and API suite exercises a compiled app in separate processes.
 
-The native test requires a signed-in user session and a built app. It uses its own temporary database and system registration, closes the browser and web server, verifies a scheduled capture, tests worker crash recovery, cancellation, and missed schedules, and removes its registration. On Linux, the current user must be able to access `systemctl --user`.
+The native test requires a signed-in user session and a built app. It uses its own temporary database and system registration, closes the browser and web server, verifies a scheduled capture, tests worker crash recovery, cancellation, and missed schedules, and removes its registration. On Linux the test requires `systemctl --user` access and the namespace isolation dependencies listed above.
 
 To verify automatic startup at sign-in, enable a future schedule, sign out, sign back in, and leave the web server closed until the scheduled time passes. Reopen the app and check the run history.
 

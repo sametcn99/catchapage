@@ -4,6 +4,7 @@ import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { chromium, type Page } from "playwright"
 import {
+  defaultPrivacy,
   defaultProfile,
   type Artifact,
   type Background,
@@ -197,7 +198,7 @@ async function mockData(page: Page, png: Buffer) {
         profiles,
         lists,
         descriptors: ["Desktop Chrome", "iPad (gen 7)", "Pixel 5"],
-        settings: { outputRoot: "/home/demo/.local/share/catchapage/artifacts" },
+        settings: { ...defaultPrivacy, outputRoot: "/home/demo/.local/share/catchapage/artifacts" },
       },
     ],
     ["/api/background", worker],

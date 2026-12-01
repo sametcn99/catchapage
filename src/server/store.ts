@@ -7,6 +7,7 @@ import {
   type Capture,
   type Entity,
   type Profile,
+  type PrivacySettings,
   type Run,
   type RunDetail,
   type Schedule,
@@ -16,6 +17,8 @@ import {
   type Status,
   type UrlList,
   displayUrl,
+  defaultPrivacy,
+  defaultStorage,
 } from "../model.js"
 import { nextOccurrence, scheduleAnchor } from "./schedule.js"
 
@@ -48,6 +51,8 @@ type CaptureUpdate = Pick<
 
 const schema = `
 CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), outputRoot TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS privacy_settings (id INTEGER PRIMARY KEY CHECK(id=1), spec TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS artifact_deletions (path TEXT PRIMARY KEY NOT NULL, bytes INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS profiles (id TEXT PRIMARY KEY, spec TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS lists (id TEXT PRIMARY KEY, spec TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS schedules (
@@ -112,7 +117,9 @@ export class Store {
   constructor(readonly dataDir: string) {
     mkdirSync(dataDir, { recursive: true, mode: 0o700 })
     this.db = new Database(join(dataDir, "catchapage.sqlite"), { strict: true })
-    this.db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
+    this.db.exec(
+      "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;",
+    )
     this.transaction(() => {
       this.db.exec(schema)
       this.db
@@ -146,14 +153,107 @@ export class Store {
   }
 
   settings(): Settings {
-    const settings = this.get<Settings>("SELECT outputRoot FROM settings WHERE id=1")
+    const settings = this.get<{ outputRoot: string }>("SELECT outputRoot FROM settings WHERE id=1")
     if (!settings) throw new Error("The settings row is missing.")
-    return settings
+    const row = this.get<{ spec: string }>("SELECT spec FROM privacy_settings WHERE id=1")
+    return { ...defaultPrivacy, ...(row ? parse<PrivacySettings>(row.spec) : {}), ...settings }
   }
 
   setOutputRoot(outputRoot: string): Settings {
     this.db.prepare("UPDATE settings SET outputRoot=? WHERE id=1").run(outputRoot)
     return this.settings()
+  }
+
+  setPrivacySettings(settings: PrivacySettings): Settings {
+    this.db
+      .prepare("INSERT OR REPLACE INTO privacy_settings VALUES (1,?)")
+      .run(JSON.stringify(settings))
+    return this.settings()
+  }
+
+  remainingArtifactBytes() {
+    const { diskQuotaMiB } = this.settings()
+    if (!diskQuotaMiB) return Infinity
+    const bytes =
+      this.get<{ bytes: number }>(`SELECT
+      (SELECT COALESCE(SUM(bytes),0) FROM artifacts) +
+      (SELECT COALESCE(SUM(bytes),0) FROM artifact_deletions) AS bytes`)?.bytes ?? 0
+    return Math.max(0, diskQuotaMiB * 1024 ** 2 - bytes)
+  }
+
+  requestExpiredDeletions(now: number) {
+    this.transaction(() => {
+      const rows = this.all<RunRow>(
+        `SELECT * FROM runs WHERE endedAt IS NOT NULL
+        AND json_extract(snapshot, '$.profile.storage.retentionDays') > 0
+        AND endedAt + json_extract(snapshot, '$.profile.storage.retentionDays') * 86400000 <= ?
+        ORDER BY endedAt LIMIT 50`,
+        now,
+      )
+      for (const row of rows) this.queueDeletion(row)
+    })
+  }
+
+  requestRunDeletion(id: string) {
+    this.transaction(() => {
+      const row = this.runRow(id)
+      if (row.endedAt === null)
+        throw new HttpError(409, "Finish or cancel the run before deleting it.")
+      this.queueDeletion(row)
+    })
+  }
+
+  private queueDeletion(row: RunRow) {
+    const { outputRoot } = parse<Snapshot>(row.snapshot)
+    if (row.directory && row.directory === this.runDirectory(outputRoot, row)) {
+      this.db
+        .prepare(`INSERT OR IGNORE INTO artifact_deletions
+        SELECT ?, COALESCE(SUM(bytes),0) FROM artifacts WHERE runId=?`)
+        .run(row.directory, row.id)
+    }
+    this.db.prepare("DELETE FROM artifacts WHERE runId=?").run(row.id)
+    this.db.prepare("DELETE FROM captures WHERE runId=?").run(row.id)
+    this.db.prepare("UPDATE schedule_events SET runId=NULL WHERE runId=?").run(row.id)
+    this.db.prepare("DELETE FROM runs WHERE id=?").run(row.id)
+  }
+
+  pendingDeletions() {
+    return this.all<{ path: string }>("SELECT path FROM artifact_deletions ORDER BY rowid LIMIT 50")
+  }
+
+  hasMaintenance(now = Date.now()) {
+    return Boolean(
+      this.get(
+        `SELECT 1 FROM artifact_deletions UNION ALL
+      SELECT 1 FROM runs WHERE endedAt IS NOT NULL
+      AND json_extract(snapshot, '$.profile.storage.retentionDays') > 0
+      AND endedAt + json_extract(snapshot, '$.profile.storage.retentionDays') * 86400000 <= ?
+      LIMIT 1`,
+        now,
+      ),
+    )
+  }
+
+  finishDeletion(path: string) {
+    this.db.prepare("DELETE FROM artifact_deletions WHERE path=?").run(path)
+  }
+
+  private runDirectory(outputRoot: string, row: Pick<RunRow, "id" | "createdAt">) {
+    return join(
+      outputRoot,
+      `${new Date(row.createdAt).toISOString().replace(/[:.]/g, "-")}-${row.id}`,
+    )
+  }
+
+  private discardFinishedUrls(row: RunRow) {
+    const { profile } = parse<Snapshot>(row.snapshot)
+    if ((profile.storage ?? defaultStorage).discardRunUrls) {
+      this.db
+        .prepare(
+          "UPDATE runs SET snapshot=json_set(snapshot,'$.list.entries',json('[]')) WHERE id=?",
+        )
+        .run(row.id)
+    }
   }
 
   entities<T>(table: "profiles" | "lists"): Entity<T>[] {
@@ -433,10 +533,7 @@ export class Store {
       if (!candidate) return undefined
       const row = this.runRow(candidate.id)
       const snapshot = parse<Snapshot>(row.snapshot)
-      const directory = join(
-        snapshot.outputRoot,
-        `${new Date(row.createdAt).toISOString().replace(/[:.]/g, "-")}-${row.id}`,
-      )
+      const directory = this.runDirectory(snapshot.outputRoot, row)
       this.db
         .prepare("UPDATE runs SET status='running',startedAt=?,owner=?,directory=? WHERE id=?")
         .run(Date.now(), token, directory, row.id)
@@ -538,18 +635,21 @@ export class Store {
       this.db
         .prepare("UPDATE runs SET status=?, endedAt=?, error=? WHERE id=?")
         .run(status, Date.now(), error ?? null, id)
+      this.discardFinishedUrls(row)
       return true
     })
   }
 
   cancelRun(id: string) {
     this.transaction(() => {
-      const { status } = this.runRow(id)
+      const row = this.runRow(id)
+      const { status } = row
       if (status === "queued") {
         this.db
           .prepare("UPDATE runs SET cancel=1,status='cancelled',endedAt=? WHERE id=?")
           .run(Date.now(), id)
         this.db.prepare("UPDATE captures SET status='cancelled' WHERE runId=?").run(id)
+        this.discardFinishedUrls(row)
       } else if (status === "running") {
         this.db.prepare("UPDATE runs SET cancel=1 WHERE id=?").run(id)
       } else {

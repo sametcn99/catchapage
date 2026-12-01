@@ -28,6 +28,11 @@ export const statusLabels: Record<Status, string> = {
 
 const size = z.number().int().min(1).max(10000).optional()
 const boundedText = z.string().trim().max(500)
+const socksProxy = boundedText.refine((value) => {
+  if (!/^socks5:\/\/(?:[a-z\d.-]+|\[[\da-f:.]+\]):\d{1,5}\/?$/i.test(value)) return false
+  const url = URL.parse(value)
+  return !!url?.port && url.port !== "0"
+}, "Enter a SOCKS5 address with a host and port, such as socks5://127.0.0.1:1080")
 const zoned = (value: string) => {
   try {
     new Intl.DateTimeFormat("en", { timeZone: value })
@@ -56,6 +61,68 @@ const deviceSchema = z.object({
   userAgent: boundedText.optional(),
 })
 
+const directNetworkSchema = z
+  .strictObject({
+    dnsMode: z.enum(["system", "custom"]),
+    dns: z.array(boundedText.min(1)).max(8),
+    hosts: z.array(z.object({ from: boundedText.min(1), to: boundedText.min(1) })).max(50),
+  })
+  .refine((network) => network.dnsMode === "system" || network.dns.length > 0, {
+    path: ["dns"],
+    message: "Enter at least one DNS server",
+  })
+
+export type DirectNetwork = z.infer<typeof directNetworkSchema>
+
+const legacyNetworkSchema = z.union([
+  directNetworkSchema,
+  z.strictObject({ socksProxy, direct: directNetworkSchema }),
+])
+
+const privateHttpsUrl = z.url({ protocol: /^https$/ }).refine((value) => {
+  const url = URL.parse(value)
+  return Boolean(url && !url.username && !url.password && !url.hash)
+}, "Enter an HTTPS URL without credentials or a fragment.")
+
+const webPorts = z.array(z.number().int().min(1).max(65535)).min(1).max(30).optional()
+
+export const networkPolicySchema = z.discriminatedUnion("access", [
+  z.strictObject({
+    access: z.literal("public"),
+    httpsOnly: z.boolean(),
+    isolate: z.boolean().optional(),
+    ports: webPorts,
+  }),
+  z.strictObject({
+    access: z.literal("trusted"),
+    httpsOnly: z.boolean(),
+    isolate: z.boolean().optional(),
+    targets: z.array(boundedText.min(1)).min(1).max(250),
+  }),
+  z.strictObject({
+    access: z.literal("proxy"),
+    httpsOnly: z.boolean(),
+    proxy: socksProxy,
+    resolver: privateHttpsUrl,
+    checkUrl: z.union([z.literal(""), privateHttpsUrl]),
+    ports: webPorts,
+  }),
+])
+
+export const storagePolicySchema = z.object({
+  retentionDays: z.number().int().min(0).max(3650),
+  captureMiB: z.number().int().min(1).max(2048),
+  logKiB: z.number().int().min(1).max(16384),
+  discardRunUrls: z.boolean(),
+})
+
+export const defaultStorage = {
+  retentionDays: 0,
+  captureMiB: 64,
+  logKiB: 256,
+  discardRunUrls: true,
+}
+
 export const profileSchema = z.object({
   name: z.string().trim().min(1).max(100),
   devices: z
@@ -75,19 +142,16 @@ export const profileSchema = z.object({
     pageLogs: z.boolean(),
     contentBlocking: z.boolean().default(false),
   }),
-  network: z
-    .object({
-      dnsMode: z.enum(["system", "custom"]),
-      dns: z.array(boundedText.min(1)).max(8),
-      hosts: z.array(z.object({ from: boundedText.min(1), to: boundedText.min(1) })).max(50),
-    })
-    .refine((network) => network.dnsMode === "system" || network.dns.length > 0, {
-      path: ["dns"],
-      message: "Enter at least one DNS server",
-    }),
+  // Keep direct-only settings nested in proxied profiles so an older worker fails before
+  // navigation instead of loading the page with its legacy DNS and host settings.
+  network: z.union([
+    legacyNetworkSchema,
+    z.strictObject({ policy: networkPolicySchema, saved: legacyNetworkSchema }),
+  ]),
+  storage: storagePolicySchema.optional(),
 })
 
-export const defaultProfile: Profile = {
+export const defaultProfile: Profile & { network: DirectNetwork } = {
   name: "Standard capture",
   devices: ["desktop", "tablet", "mobile"],
   options: {
@@ -189,6 +253,7 @@ export const scheduleSchema = z.object({
 
 export type Device = (typeof devices)[number]
 export type DeviceOptions = z.infer<typeof deviceSchema>
+export type NetworkPolicy = z.infer<typeof networkPolicySchema>
 export type Status = (typeof statuses)[number]
 export type Profile = z.infer<typeof profileSchema>
 export type UrlList = z.infer<typeof listSchema>
@@ -241,7 +306,20 @@ export type Run = {
   error: string | null
 }
 export type RunDetail = Run & { captures: Capture[]; artifacts: Artifact[] }
-export type Settings = { outputRoot: string }
+export const privacySettingsSchema = z.object({
+  automaticUpdates: z.boolean(),
+  allowExtensionDownload: z.boolean(),
+  diskQuotaMiB: z.number().int().min(0).max(1048576),
+  sessionMinutes: z.number().int().min(15).max(1440),
+})
+export const defaultPrivacy = {
+  automaticUpdates: true,
+  allowExtensionDownload: true,
+  diskQuotaMiB: 0,
+  sessionMinutes: 480,
+}
+export type PrivacySettings = z.infer<typeof privacySettingsSchema>
+export type Settings = { outputRoot: string } & PrivacySettings
 export type Background = {
   status: "running" | "stopped" | "repair"
   platform: "linux" | "win32" | "darwin" | "unsupported"

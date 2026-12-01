@@ -47,10 +47,10 @@ export async function session(server: Awaited<ReturnType<typeof web>>) {
     headers: { origin: server.origin, "Content-Type": "application/json" },
     body: JSON.stringify({ token }),
   })
-  const cookie = bootstrap.headers.get("set-cookie")?.split(";")[0]
-  if (!bootstrap.ok || !cookie) throw new Error("Could not establish a local test session.")
+  const { token: sessionToken } = (await bootstrap.json()) as { token?: string }
+  if (!bootstrap.ok || !sessionToken) throw new Error("Could not establish a local test session.")
   return async (path: string, method = "GET", data?: unknown) => {
-    const headers = new Headers({ origin: server.origin, cookie })
+    const headers = new Headers({ origin: server.origin, Authorization: `Bearer ${sessionToken}` })
     if (data !== undefined) headers.set("Content-Type", "application/json")
     return fetch(`${server.origin}/api${path}`, {
       method,

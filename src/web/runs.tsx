@@ -32,12 +32,14 @@ import {
 } from "../model.js"
 import {
   type Catalog,
+  DownloadLink,
   Empty,
   ErrorBox,
   Link,
   PageTitle,
   StatusBadge,
   api,
+  authenticatedFetch,
   byteSize,
   dateTime,
   deviceIcons,
@@ -46,6 +48,7 @@ import {
   useAction,
   useData,
 } from "./ui.js"
+import { ShareScreenshot } from "./share.js"
 
 type RunPage = { rows: Run[]; total: number; page: number; size: number }
 
@@ -356,20 +359,33 @@ function FilePreview({ id, artifact }: { id: string; artifact: Artifact }) {
   const [filter, setFilter] = useState("")
   const [error, setError] = useState("")
   const [zoom, setZoom] = useState(false)
+  const [image, setImage] = useState("")
+  const [sharing, setSharing] = useState(false)
   const url = `/api/runs/${id}/files/${artifact.id}`
   useEffect(() => {
-    if (artifact.kind === "png" || artifact.kind === "mhtml") return
+    if (artifact.kind === "mhtml") return
     const abort = new AbortController()
-    fetch(url, { signal: abort.signal })
-      .then((response) => {
+    let objectUrl = ""
+    authenticatedFetch(url, { signal: abort.signal })
+      .then(async (response) => {
         if (!response.ok) throw new Error("Could not open the file.")
-        return response.text()
+        if (artifact.kind === "png") {
+          const blob = await response.blob()
+          if (!abort.signal.aborted) {
+            objectUrl = URL.createObjectURL(blob)
+            setImage(objectUrl)
+          }
+        } else {
+          setContent(await response.text())
+        }
       })
-      .then(setContent)
       .catch((error) => {
         if (!abort.signal.aborted) setError(error.message)
       })
-    return () => abort.abort()
+    return () => {
+      abort.abort()
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
   }, [url, artifact.kind])
   const lines = filter
     ? content
@@ -395,16 +411,30 @@ function FilePreview({ id, artifact }: { id: string; artifact: Artifact }) {
               {zoom ? <ZoomOut size={18} /> : <ZoomIn size={18} />}
             </button>
           )}
-          <a className="button secondary small" href={`${url}?download`}>
+          {artifact.kind === "png" && image && (
+            <button
+              className="button secondary small"
+              type="button"
+              aria-expanded={sharing}
+              onClick={() => setSharing(!sharing)}
+            >
+              Prepare for sharing
+            </button>
+          )}
+          <DownloadLink className="button secondary small" path={url}>
             <ArrowDownToLine size={16} /> Download
-          </a>
+          </DownloadLink>
         </div>
       </div>
       <ErrorBox>{error}</ErrorBox>
       {artifact.kind === "png" ? (
-        <div className={`image-preview ${zoom ? "zoom" : ""}`}>
-          <img alt="Full-page screenshot" src={url} />
-        </div>
+        sharing ? (
+          <ShareScreenshot image={image} />
+        ) : (
+          <div className={`image-preview ${zoom ? "zoom" : ""}`}>
+            {image && <img alt="Full-page screenshot" src={image} />}
+          </div>
+        )
       ) : artifact.kind === "mhtml" ? (
         <div className="archive-preview">
           <p>Download the MHTML file to open it offline in a Chromium-based browser.</p>
@@ -444,6 +474,7 @@ export function RunView({ id }: { id: string }) {
     data?.captures.find((entry) => entry.id === selected) ??
     data?.captures.find((entry) => entry.artifacts.length) ??
     data?.captures[0]
+  const verifiedExit = capture?.profile?.verifiedExit as { ip?: string; at?: string } | undefined
   const file =
     [...(capture?.artifacts ?? []), ...(data?.artifacts ?? [])].find(
       (entry) => entry.id === fileId,
@@ -491,9 +522,9 @@ export function RunView({ id }: { id: string }) {
             </button>
           ) : data &&
             (data.artifacts.length || data.captures.some((entry) => entry.artifacts.length)) ? (
-            <a className="button primary" href={`/api/runs/${id}/bundle`}>
+            <DownloadLink className="button primary" path={`/api/runs/${id}/bundle`}>
               <ArrowDownToLine size={17} /> Download all
-            </a>
+            </DownloadLink>
           ) : undefined
         }
       >
@@ -511,6 +542,22 @@ export function RunView({ id }: { id: string }) {
               <Clock3 size={16} /> {duration(data.durationMs)}
             </span>
             <div className="file-tabs">{fileTabs(data.artifacts)}</div>
+            {!active && (
+              <button
+                type="button"
+                className="button secondary small"
+                disabled={action.busy}
+                onClick={() => {
+                  if (!window.confirm("Permanently delete this run and its files?")) return
+                  void action.run(async () => {
+                    await api(`/runs/${id}`, "DELETE")
+                    navigate("/runs")
+                  })
+                }}
+              >
+                Delete run
+              </button>
+            )}
             {active && (
               <progress aria-label="Capture progress" value={data.completed} max={data.total} />
             )}
@@ -547,6 +594,12 @@ export function RunView({ id }: { id: string }) {
                   <div>
                     <h2>{deviceLabels[capture.device]}</h2>
                     <p>{capture.finalUrl || capture.url}</p>
+                    {verifiedExit?.ip && verifiedExit.at && (
+                      <small>
+                        Verified proxy exit {verifiedExit.ip} ·{" "}
+                        {dateTime(Date.parse(verifiedExit.at))}
+                      </small>
+                    )}
                   </div>
                   <div className="file-tabs">{fileTabs(capture.artifacts)}</div>
                 </div>

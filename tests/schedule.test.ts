@@ -1,11 +1,19 @@
 import assert from "node:assert/strict"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "bun:test"
-import { type Schedule, defaultProfile, displayUrl, normalizeUrl } from "../src/model.js"
+import {
+  type Schedule,
+  defaultPrivacy,
+  defaultProfile,
+  defaultStorage,
+  displayUrl,
+  normalizeUrl,
+} from "../src/model.js"
 import { localInstant, nextOccurrence } from "../src/server/schedule.js"
 import { Store } from "../src/server/store.js"
+import { worker } from "../src/server/worker.js"
 
 test("URL normalization accepts HTTP(S), masks query strings and handles bare host:port", () => {
   assert.equal(normalizeUrl("localhost:3000"), "https://localhost:3000/")
@@ -18,6 +26,49 @@ test("URL normalization accepts HTTP(S), masks query strings and handles bare ho
     assert.throws(() => normalizeUrl(url))
   }
 })
+
+test("retention clears completed URL snapshots and removes expired files through the worker", async () => {
+  const folder = await mkdtemp(join(tmpdir(), "catchapage-retention-"))
+  const store = new Store(folder)
+  try {
+    store.setPrivacySettings({ ...defaultPrivacy, diskQuotaMiB: 1 })
+    const profile = store.save("profiles", {
+      ...defaultProfile,
+      storage: { ...defaultStorage, retentionDays: 1 },
+    })
+    const list = store.save("lists", {
+      name: "Local retention fixture",
+      entries: [
+        { url: "https://example.test/?key=fixture-value", readySelector: "", hideSelector: "" },
+      ],
+    })
+    const id = store.enqueue(profile.id, list.id)
+    assert.ok(store.acquire("retention-fixture", false, () => false))
+    const run = store.claim("retention-fixture")
+    assert.ok(run?.directory)
+    const path = join(run.directory, "capture.log")
+    await mkdir(run.directory, { recursive: true })
+    await writeFile(path, "fixture")
+    store.setRunArtifacts(id, [
+      { id: "log", kind: "log", name: "capture.log", relative: "capture.log", bytes: 7 },
+    ])
+    store.finishRun(id)
+    store.release("retention-fixture")
+    assert.doesNotMatch(store.runRow(id).snapshot, /fixture-value/)
+    assert.equal(store.hasMaintenance(), false)
+    store.requestExpiredDeletions(Date.now() + 2 * 86400000)
+    assert.equal(store.remainingArtifactBytes(), 1024 ** 2 - 7)
+    assert.equal(store.hasMaintenance(), true)
+    assert.throws(() => store.runRow(id), /Record not found/)
+    await worker(folder, false)
+    await assert.rejects(stat(path), { code: "ENOENT" })
+    assert.equal(store.remainingArtifactBytes(), 1024 ** 2)
+    assert.equal(store.hasMaintenance(), false)
+  } finally {
+    store.close()
+    await rm(folder, { recursive: true, force: true })
+  }
+}, 10000)
 
 test("wall time skips nonexistent hours and uses the first occurrence of a repeated hour", () => {
   const timezone = "America/New_York"

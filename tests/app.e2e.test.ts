@@ -6,6 +6,7 @@ import { test } from "bun:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { pathToFileURL } from "node:url"
 import { chromium } from "playwright"
+import { captureProxy } from "../src/server/network.js"
 import { fixture, until } from "./fixtures.js"
 import { web } from "./web-fixture.js"
 
@@ -38,7 +39,14 @@ test("browser configures capture, filters history and opens downloadable offline
     }
   })
   const browser = await chromium.launch()
+  let proxy: Awaited<ReturnType<typeof captureProxy>> = null
   try {
+    proxy = await captureProxy({
+      dnsMode: "system",
+      dns: [],
+      hosts: [{ from: "archive.test", to: "127.0.0.1" }],
+    })
+    assert.ok(proxy)
     assert.equal((await fetch(`${server.origin}/api/catalog`)).status, 401)
     assert.equal(
       (
@@ -64,17 +72,48 @@ test("browser configures capture, filters history and opens downloadable offline
     await page.getByLabel("Phone", { exact: true }).uncheck()
     await page.getByLabel("Create offline MHTML archives").check()
     await page.getByLabel("Record page console messages and JavaScript errors").check()
+    await page.getByRole("combobox", { name: "Network access" }).selectOption("legacy")
+    await page.getByLabel("SOCKS5 proxy").fill(proxy.url)
+    assert.ok(await page.getByRole("combobox", { name: "DNS", exact: true }).isDisabled())
     await page.getByRole("button", { name: "Save profile" }).click()
-    await page.getByRole("link", { name: "Archive profile", exact: true }).waitFor()
+    await page.getByRole("link", { name: "Archive profile", exact: true }).click()
+    assert.equal(await page.getByLabel("SOCKS5 proxy").inputValue(), proxy.url)
     await page.getByRole("link", { name: "URL lists", exact: true }).click()
     await page.getByRole("link", { name: "New URL list", exact: true }).click()
     await page.getByLabel("List name").fill("Local pages")
-    await page.getByLabel("URL 1", { exact: true }).fill(`${site.url}/?token=fixture-secret`)
+    await page
+      .getByLabel("URL 1", { exact: true })
+      .fill(`http://archive.test:${site.port}/?token=fixture-secret`)
     await page.getByRole("button", { name: "Save list" }).click()
     await page.getByRole("link", { name: "Local pages", exact: true }).waitFor()
     await page.getByRole("link", { name: "New capture", exact: true }).click()
     await page.getByRole("button", { name: "Start capture" }).click()
     await page.getByRole("img", { name: "Full-page screenshot" }).waitFor({ timeout: 15000 })
+    await page.getByRole("button", { name: "Prepare for sharing" }).click()
+    await page.getByLabel("width", { exact: true }).fill("10")
+    await page.getByLabel("height", { exact: true }).fill("10")
+    await page.getByRole("button", { name: "Add mask", exact: true }).click()
+    await page.getByText("1 masks applied").waitFor()
+    const shareEvent = page.waitForEvent("download")
+    await page.getByRole("button", { name: "Export for sharing" }).click()
+    const shared = await shareEvent
+    assert.equal(shared.suggestedFilename(), "capture.png")
+    const sharedPath = join(root, "shared.png")
+    await shared.saveAs(sharedPath)
+    const sharedPng = await readFile(sharedPath)
+    const maskedPixel = await page.evaluate(
+      async (bytes) => {
+        const image = await createImageBitmap(
+          new Blob([Uint8Array.from(bytes)], { type: "image/png" }),
+        )
+        const canvas = new OffscreenCanvas(1, 1)
+        const ctx = canvas.getContext("2d")
+        ctx?.drawImage(image, 0, 0)
+        return Array.from(ctx?.getImageData(0, 0, 1, 1).data ?? [])
+      },
+      [...sharedPng],
+    )
+    assert.deepEqual(maskedPixel, [0, 0, 0, 255])
     await page.getByRole("button", { name: "HTML", exact: true }).click()
     await until(() =>
       page
@@ -120,10 +159,10 @@ test("browser configures capture, filters history and opens downloadable offline
     await page.getByRole("combobox", { name: "Run status" }).selectOption("success")
     await page.getByRole("combobox", { name: "Sort by" }).selectOption("durationMs")
     const search = page.getByRole("textbox", { name: "Search by URL or hostname" })
-    await search.fill("127.0.0.1")
+    await search.fill("archive.test")
     await search.press("Enter")
     await page.getByRole("link", { name: "Archive profile", exact: true }).waitFor()
-    assert.match(page.url(), /status=success.*sort=durationMs.*q=127\.0\.0\.1/)
+    assert.match(page.url(), /status=success.*sort=durationMs.*q=archive\.test/)
     await page.setViewportSize({ width: 390, height: 810 })
     assert.ok(
       await page.evaluate(() => document.documentElement.scrollWidth === innerWidth),
@@ -172,6 +211,7 @@ test("browser configures capture, filters history and opens downloadable offline
     })
   } finally {
     await browser.close()
+    await proxy?.close()
     await site.close()
     await server.stop()
     await delay(2000)

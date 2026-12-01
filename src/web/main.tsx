@@ -29,6 +29,7 @@ import {
   Link,
   PageTitle,
   api,
+  setSession,
   useData,
   useRoute,
   useAction,
@@ -318,7 +319,8 @@ async function start() {
   try {
     if (access) {
       history.replaceState({}, "", location.pathname + location.search)
-      await api("/session", "POST", { token: access })
+      const session = await api<{ token: string }>("/session", "POST", { token: access })
+      setSession(session.token)
     } else {
       await api("/overview")
     }

@@ -5,6 +5,7 @@ import { setTimeout as wait } from "node:timers/promises"
 import {
   type BrowserContext,
   type BrowserContextOptions,
+  type LaunchOptions,
   type Page,
   type Response,
   chromium,
@@ -16,6 +17,7 @@ import {
   type Device,
   type Profile,
   type UrlEntry,
+  defaultStorage,
   deviceDescriptors,
   displayUrl,
 } from "../model.js"
@@ -25,6 +27,7 @@ import {
   openFilteredContext,
   prepareContentBlocking,
 } from "./content-blocking.js"
+import { isolatedChromium } from "./isolation.js"
 import { captureProxy } from "./network.js"
 import type { ArtifactFile, Snapshot, Store } from "./store.js"
 
@@ -91,6 +94,23 @@ const temporaryNetwork = (error: unknown) =>
   /TimeoutError|ERR_(CONNECTION_(RESET|CLOSED|TIMED_OUT|REFUSED)|TIMED_OUT|NETWORK_CHANGED|INTERNET_DISCONNECTED|SOCKS_CONNECTION_FAILED)/.test(
     String(error),
   )
+
+function captureLaunchError(error: unknown): never {
+  const message = String(error)
+  if (/unshare:.*(?:not permitted|permission denied)/i.test(message)) {
+    throw new Error(
+      "The operating system blocked Linux namespace isolation. Configure namespace access for the background worker before retrying.",
+      { cause: error },
+    )
+  }
+  if (/No usable sandbox|Chromium sandboxing failed/i.test(message)) {
+    throw new Error(
+      "Chromium could not start with its sandbox enabled. Check the browser and worker sandbox permissions before retrying.",
+      { cause: error },
+    )
+  }
+  throw error
+}
 
 async function navigate(
   page: Page,
@@ -170,6 +190,8 @@ async function captureVariant(
   log: Log,
   verifyWorker: () => void,
   networkError: (url: string) => string | undefined,
+  budget: { remaining: number },
+  exit: { ip: string; at: string } | null,
 ): Promise<Published> {
   const start = Date.now()
   const deadline = AbortSignal.timeout(snapshot.profile.capture.totalMs)
@@ -183,6 +205,13 @@ async function captureVariant(
     error: null,
     profile: null,
   }
+  let reserved = 0
+  const take = (bytes: number) => {
+    if (bytes > budget.remaining)
+      throw new Error("The artifact size limit for this run was reached.")
+    budget.remaining -= bytes
+    reserved += bytes
+  }
   let context: BrowserContext | undefined
   let cleanupContext: CaptureContext["cleanup"]
   let staging: string | undefined
@@ -194,8 +223,14 @@ async function captureVariant(
 
   try {
     bounded.throwIfAborted()
-    const options = contextOptions(device, snapshot.profile)
-    result.profile = { engine: "chromium", ...options }
+    const policy =
+      "policy" in snapshot.profile.network ? snapshot.profile.network.policy : undefined
+    const options: BrowserContextOptions = {
+      ...contextOptions(device, snapshot.profile),
+      acceptDownloads: false,
+      ...(policy ? { serviceWorkers: "block" } : {}),
+    }
+    result.profile = { engine: "chromium", ...options, ...(exit ? { verifiedExit: exit } : {}) }
     if (snapshot.profile.capture.contentBlocking) result.stage = "content-blocking"
     const opened = await openContext(
       options,
@@ -214,6 +249,14 @@ async function captureVariant(
       )
     }
     result.stage = "context"
+    if (policy?.httpsOnly) {
+      await context.route("**/*", (route) =>
+        route.request().url().startsWith("http:")
+          ? route.abort("blockedbyclient")
+          : route.continue(),
+      )
+      await context.routeWebSocket("ws://**", (socket) => socket.close({ code: 1008 }))
+    }
     const page = await context.newPage()
     const fonts = new Map<string, Promise<ArchivedFont[]>>()
     if (snapshot.profile.capture.archive) {
@@ -283,13 +326,25 @@ async function captureVariant(
         ...(resources ? { resources } : {}),
       })
     }
-    await page.screenshot({
-      path: target("page.png"),
+    const pixels = await page.evaluate(() => {
+      const root = document.documentElement
+      return (
+        Math.max(root.scrollWidth, innerWidth) *
+        Math.max(root.scrollHeight, innerHeight) *
+        devicePixelRatio ** 2
+      )
+    })
+    if (pixels > 100_000_000)
+      throw new Error("The page exceeds the full-page screenshot pixel limit.")
+    const png = await page.screenshot({
       fullPage: true,
       animations: "disabled",
       caret: "hide",
     })
-    await writeFile(target("page.html"), await page.content())
+    const html = await page.content()
+    take(png.length + Buffer.byteLength(html))
+    await writeFile(target("page.png"), png)
+    await writeFile(target("page.html"), html)
     await add("png", "page.png")
     await add("html", "page.html")
 
@@ -311,8 +366,12 @@ async function captureVariant(
             ),
           ),
         ].slice(0, 1000)
+        const bytes = Buffer.byteLength(packaged)
+        if (bytes > budget.remaining)
+          throw new Error("The archive exceeds the remaining artifact size limit.")
         await writeFile(target("page.mhtml"), packaged)
         await add("mhtml", "page.mhtml", resources)
+        take(bytes)
       } catch (error) {
         bounded.throwIfAborted()
         result.error = redactMessage(String(error), [entry.url])
@@ -331,6 +390,7 @@ async function captureVariant(
     staging = undefined
     return { result, files }
   } catch (error) {
+    budget.remaining += reserved
     result.status = signal.aborted ? "cancelled" : "failed"
     const detail = result.stage === "navigation" ? networkError(entry.url) : undefined
     result.error = redactMessage(
@@ -350,7 +410,13 @@ async function captureVariant(
   }
 }
 
-export async function executeCapture(store: Store, runId: string, log: Log, signal: AbortSignal) {
+export async function executeCapture(
+  store: Store,
+  runId: string,
+  log: Log,
+  signal: AbortSignal,
+  reservedBytes = 0,
+) {
   const run = store.runRow(runId)
   const snapshot = JSON.parse(run.snapshot) as Snapshot
   const directory = run.directory
@@ -358,19 +424,64 @@ export async function executeCapture(store: Store, runId: string, log: Log, sign
     throw new Error("The capture directory or worker has not been assigned.")
   const token = run.owner
   signal.throwIfAborted()
-  const proxy = await captureProxy(snapshot.profile.network)
+  const remaining = store.remainingArtifactBytes() - reservedBytes
+  if (remaining <= 0) throw new Error("The workspace artifact quota was reached.")
+  const network = snapshot.profile.network
+  const policy = "policy" in network ? network.policy : undefined
+  const saved = "policy" in network ? network.saved : network
+  const direct =
+    policy?.access === "proxy"
+      ? { dnsMode: "system" as const, dns: [], hosts: [] }
+      : "socksProxy" in saved
+        ? saved.direct
+        : saved
+  const isolation =
+    policy && (policy.access === "proxy" || policy.isolate) ? await isolatedChromium() : undefined
+  let proxy: Awaited<ReturnType<typeof captureProxy>> = null
   try {
-    const launchOptions = proxy ? { proxy: { server: proxy.url, bypass: "<-loopback>" } } : {}
+    if (policy || !("socksProxy" in saved))
+      proxy = await captureProxy(direct, policy, isolation?.socket)
+    const launchOptions: Pick<
+      LaunchOptions,
+      "proxy" | "args" | "chromiumSandbox" | "executablePath"
+    > = {
+      chromiumSandbox: true,
+      executablePath: isolation?.launcher,
+    }
+    const proxyServer = policy ? proxy?.url : "socksProxy" in saved ? saved.socksProxy : proxy?.url
+    if (proxyServer) launchOptions.proxy = { server: proxyServer, bypass: "<-loopback>" }
+    if (proxyServer) {
+      const { hostname } = new URL(proxyServer)
+      launchOptions.args = [
+        `--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE ${hostname}`,
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+        "--disable-quic",
+      ]
+      log("network", "Routing page traffic through the capture proxy.")
+    }
+    const exit = (await proxy?.check()) ?? null
+    const budget = {
+      remaining: Math.min(
+        remaining,
+        (snapshot.profile.storage ?? defaultStorage).captureMiB * 1024 ** 2,
+      ),
+    }
     const blocking = snapshot.profile.capture.contentBlocking
-    const browser = blocking ? undefined : await chromium.launch(launchOptions)
+    const browser = blocking
+      ? undefined
+      : await chromium.launch(launchOptions).catch(captureLaunchError)
     try {
       let openContext: OpenContext
       if (browser) {
         openContext = async (options) => ({ context: await browser.newContext(options) })
       } else {
-        const prepared = await prepareContentBlocking(store.dataDir, signal).then(
-          (directory) => ({ directory } as const),
-          (error: unknown) => ({ error } as const),
+        const prepared = await prepareContentBlocking(
+          store.dataDir,
+          signal,
+          policy?.access !== "proxy" && store.settings().allowExtensionDownload,
+        ).then(
+          (directory) => ({ directory }) as const,
+          (error: unknown) => ({ error }) as const,
         )
         signal.throwIfAborted()
         openContext = async (options, timeout, bounded) => {
@@ -382,7 +493,7 @@ export async function executeCapture(store: Store, runId: string, log: Log, sign
             { ...options, ...launchOptions },
             timeout,
             bounded,
-          )
+          ).catch(captureLaunchError)
         }
       }
       const captures = store.captures(runId)
@@ -405,6 +516,8 @@ export async function executeCapture(store: Store, runId: string, log: Log, sign
               (stage, message) => log(stage, redactMessage(message, [entry.url]), variant.id),
               () => store.assertLease(token),
               (url) => proxy?.failure(url),
+              budget,
+              exit,
             )
             store.finishCapture(runId, variant.id, result, files, token)
             log(result.stage ?? "complete", result.error ?? "Capture complete.", variant.id)
@@ -418,7 +531,11 @@ export async function executeCapture(store: Store, runId: string, log: Log, sign
       await browser?.close()
     }
   } finally {
-    await proxy?.close()
+    try {
+      await proxy?.close()
+    } finally {
+      await isolation?.close()
+    }
   }
 }
 

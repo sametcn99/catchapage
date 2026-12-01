@@ -1,9 +1,14 @@
-import { createHash } from "node:crypto"
-import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { createHash, randomUUID } from "node:crypto"
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { basename, dirname, join } from "node:path"
+import { dirname, join } from "node:path"
 import { unzipSync } from "fflate"
-import { type BrowserContext, type BrowserContextOptions, chromium } from "playwright"
+import {
+  type BrowserContext,
+  type BrowserContextOptions,
+  chromium,
+  type LaunchOptions,
+} from "playwright"
 
 const version = "2026.1127.1828"
 const downloadUrl = `https://github.com/uBlockOrigin/uBOL-home/releases/download/${version}/uBOLite_${version}.chromium.zip`
@@ -44,19 +49,8 @@ export type CaptureContext = {
   cleanup?: () => Promise<void>
 }
 
-async function cachedExtension(directory: string) {
-  try {
-    const manifest = JSON.parse(
-      await readFile(join(directory, "manifest.json"), "utf8"),
-    ) as Manifest
-    return (
-      manifest.version === version &&
-      manifest.manifest_version === 3 &&
-      manifest.background.service_worker === workerPath
-    )
-  } catch {
-    return false
-  }
+function verified(bytes: Uint8Array) {
+  return bytes.length === packageSize && createHash("sha256").update(bytes).digest("hex") === sha256
 }
 
 async function downloadExtension(signal: AbortSignal) {
@@ -64,11 +58,26 @@ async function downloadExtension(signal: AbortSignal) {
     signal: AbortSignal.any([signal, AbortSignal.timeout(60000)]),
   })
   if (!response.ok) throw new Error(`The extension download returned HTTP ${response.status}.`)
-  const bytes = await response.bytes()
-  if (bytes.length !== packageSize || createHash("sha256").update(bytes).digest("hex") !== sha256) {
+  if (!response.body) throw new Error("The extension response was empty.")
+  const reader = response.body.getReader()
+  const bytes = new Uint8Array(packageSize)
+  let position = 0
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      if (value.length + position > bytes.length)
+        throw new Error("The extension package was too large.")
+      bytes.set(value, position)
+      position += value.length
+    }
+  } finally {
+    await reader.cancel().catch(() => {})
+  }
+  if (position !== packageSize || !verified(bytes)) {
     throw new Error("The extension download did not match the official package checksum.")
   }
-  return unzipSync(bytes)
+  return bytes
 }
 
 function fitChromiumSelectorLimit(bytes: Uint8Array) {
@@ -85,35 +94,31 @@ function fitChromiumSelectorLimit(bytes: Uint8Array) {
   )
 }
 
-export async function prepareContentBlocking(dataDir: string, signal: AbortSignal) {
-  const parent = join(dataDir, "extensions")
-  const directory = join(parent, `ublock-origin-lite-${version}`)
-  if (await cachedExtension(directory)) return directory
-
-  await mkdir(parent, { recursive: true, mode: 0o700 })
-  const staging = await mkdtemp(join(parent, ".download-"))
-  try {
-    const files = await downloadExtension(signal)
-    for (const [name, bytes] of Object.entries(files)) {
-      signal.throwIfAborted()
-      const parts = name.replace(/\/$/, "").split("/")
-      if (parts.some((part) => !part || part === "." || part === ".." || /[\\:]/.test(part))) {
-        throw new Error("The extension package contains an invalid file path.")
-      }
-      if (name.endsWith("/")) continue
-      const path = join(staging, ...parts)
-      await mkdir(dirname(path), { recursive: true })
-      await writeFile(path, name === genericCssScript ? fitChromiumSelectorLimit(bytes) : bytes)
+export async function prepareContentBlocking(
+  dataDir: string,
+  signal: AbortSignal,
+  allowDownload = true,
+) {
+  const directory = join(dataDir, "extensions", `ublock-origin-lite-${version}`)
+  const packageFile = join(directory, "source.zip")
+  let bytes: Uint8Array | undefined = await readFile(packageFile).catch(() => undefined)
+  if (!bytes || !verified(bytes)) {
+    if (!allowDownload)
+      throw new Error(
+        "A verified extension package is required. Enable package download in Settings to install it.",
+      )
+    bytes = await downloadExtension(signal)
+    await mkdir(directory, { recursive: true, mode: 0o700 })
+    const temporary = join(directory, `.download-${randomUUID()}`)
+    try {
+      await writeFile(temporary, bytes, { mode: 0o600 })
+      await rename(temporary, packageFile)
+    } finally {
+      await rm(temporary, { force: true })
     }
-    if (!(await cachedExtension(staging))) throw new Error("The extension manifest is invalid.")
-    signal.throwIfAborted()
-    await rename(staging, directory).catch(async (error) => {
-      if (!(await cachedExtension(directory))) throw error
-    })
-    return directory
-  } finally {
-    await rm(staging, { recursive: true, force: true, maxRetries: 3 })
   }
+  signal.throwIfAborted()
+  return unzipSync(bytes)
 }
 
 export function selectRulesets(
@@ -214,8 +219,9 @@ async function configureExtension(context: BrowserContext, locale: string) {
 }
 
 export async function openFilteredContext(
-  extension: string,
-  options: BrowserContextOptions,
+  extension: Record<string, Uint8Array>,
+  options: BrowserContextOptions &
+    Pick<LaunchOptions, "args" | "chromiumSandbox" | "executablePath">,
   timeout: number,
   signal: AbortSignal,
 ): Promise<CaptureContext> {
@@ -227,18 +233,28 @@ export async function openFilteredContext(
   try {
     signal.throwIfAborted()
     const instance = join(directory, "extension")
-    // Chromium rewrites the static rule indexes inside an unpacked extension directory.
-    // Give each browser its own copy so parallel launches cannot delete each other's indexes.
-    await cp(extension, instance, {
-      recursive: true,
-      filter: (source) => basename(source) !== "_metadata",
-    })
+    // Only the verified package supplies launch files. Chromium generates
+    // its indexes independently in each temporary extension directory.
+    for (const [name, bytes] of Object.entries(extension)) {
+      const parts = name.replace(/\/$/, "").split("/")
+      if (parts.some((part) => !part || part === "." || part === ".." || /[\\:]/.test(part))) {
+        throw new Error("The extension package contains an invalid file path.")
+      }
+      if (name.endsWith("/") || parts.includes("_metadata")) continue
+      const path = join(instance, ...parts)
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, name === genericCssScript ? fitChromiumSelectorLimit(bytes) : bytes)
+    }
     signal.throwIfAborted()
     context = await chromium.launchPersistentContext(join(directory, "profile"), {
       ...options,
       channel: "chromium",
       timeout: Math.max(1, deadline - Date.now()),
-      args: [`--disable-extensions-except=${instance}`, `--load-extension=${instance}`],
+      args: [
+        ...(options.args ?? []),
+        `--disable-extensions-except=${instance}`,
+        `--load-extension=${instance}`,
+      ],
     })
     signal.addEventListener("abort", abort, { once: true })
     signal.throwIfAborted()

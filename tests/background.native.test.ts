@@ -11,11 +11,12 @@ import {
   type ScheduleItem,
   defaultProfile,
 } from "../src/model.js"
+import { captureProxy } from "../src/server/network.js"
 import { WorkerService } from "../src/server/platform.js"
 import { fixture, until } from "./fixtures.js"
 import { mainFile, web } from "./web-fixture.js"
 
-test("native user service applies scheduled filtering with the app closed, recovers, cancels, and skips missed runs", async () => {
+test("native user service proxies and filters scheduled captures with the app closed, recovers, cancels, and skips missed runs", async () => {
   const root = await mkdtemp(join(tmpdir(), "catchapage-native-"))
   const service = new WorkerService(root, mainFile)
   const site = await fixture((request, response) => {
@@ -26,7 +27,15 @@ test("native user service applies scheduled filtering with the app closed, recov
   })
   let server = await web(root)
   let browser = await chromium.launch()
+  let proxy: Awaited<ReturnType<typeof captureProxy>> = null
   try {
+    if (process.platform !== "linux") {
+      proxy = await captureProxy({
+        ...defaultProfile.network,
+        hosts: [{ from: "native-capture.test", to: "127.0.0.1" }],
+      })
+      assert.ok(proxy)
+    }
     let page = await browser.newPage()
     await page.goto(server.link)
     await page.getByRole("heading", { name: "Capture dashboard" }).waitFor()
@@ -35,10 +44,13 @@ test("native user service applies scheduled filtering with the app closed, recov
         async (request) => {
           const result = await fetch(`/api${request.path}`, {
             method: request.method,
+            headers: {
+              Authorization: `Bearer ${sessionStorage.getItem("catchapage-session")}`,
+              ...(request.data === undefined ? {} : { "Content-Type": "application/json" }),
+            },
             ...(request.data === undefined
               ? {}
               : {
-                  headers: { "Content-Type": "application/json" },
                   body: JSON.stringify(request.data),
                 }),
           })
@@ -55,6 +67,15 @@ test("native user service applies scheduled filtering with the app closed, recov
     const blocking = page.getByLabel("Use uBlock Origin Lite")
     assert.equal(await blocking.isChecked(), false)
     await blocking.check()
+    if (proxy) {
+      await page.getByRole("combobox", { name: "Network access" }).selectOption("legacy")
+      await page.getByLabel("SOCKS5 proxy").fill(proxy.url)
+    } else {
+      await page.getByRole("combobox", { name: "Network access" }).selectOption("trusted")
+      await page.getByLabel("Trusted origins").fill(site.url)
+      await page.getByLabel("Require HTTPS").uncheck()
+      await page.getByLabel("Isolate Chromium network and files").check()
+    }
     const profileSave = page.waitForResponse(
       (response) =>
         response.url().endsWith("/api/profiles") && response.request().method() === "POST",
@@ -65,7 +86,7 @@ test("native user service applies scheduled filtering with the app closed, recov
     const profile = (await profileResponse.json()) as { id: string }
     const list = await request<{ id: string }>("/lists", "POST", {
       name: "Native URL",
-      entries: [{ url: site.url }],
+      entries: [{ url: proxy ? `http://native-capture.test:${site.port}` : site.url }],
     })
     await page.getByRole("link", { name: "Schedules", exact: true }).click()
     await page.getByRole("link", { name: "New schedule", exact: true }).click()
@@ -89,13 +110,20 @@ test("native user service applies scheduled filtering with the app closed, recov
     const { Store } = await import("../src/server/store.js")
     const database = new Store(root)
     try {
-      await until(
-        () =>
-          database
-            .runs({ sort: "createdAt", ascending: false, page: 1, size: 10 })
-            .rows.some((run) => run.status === "success" && run.source === "scheduled"),
-        90000,
-      )
+      await until(() => {
+        const run = database
+          .runs({ sort: "createdAt", ascending: false, page: 1, size: 10 })
+          .rows.find((run) => run.source === "scheduled")
+        if (run && (run.status === "failed" || run.status === "partial")) {
+          const detail = database.runDetail(run.id)
+          throw new Error(
+            detail.error ??
+              detail.captures.find(({ error }) => error)?.error ??
+              "The scheduled capture failed.",
+          )
+        }
+        return run?.status === "success"
+      }, 90000)
     } finally {
       database.close()
     }
@@ -122,6 +150,10 @@ test("native user service applies scheduled filtering with the app closed, recov
       ...defaultProfile,
       devices: ["desktop"],
       capture: { ...defaultProfile.capture, concurrency: 1, readyMs: 20000 },
+    })
+    await request(`/lists/${list.id}`, "PUT", {
+      name: "Native URL",
+      entries: [{ url: site.url }],
     })
 
     const waiting = await request<{ id: string }>("/lists", "POST", {
@@ -200,6 +232,7 @@ test("native user service applies scheduled filtering with the app closed, recov
     await browser.close()
     await server.stop()
     await service.uninstall()
+    await proxy?.close()
     await site.close()
     await rm(root, { recursive: true, force: true })
   }
