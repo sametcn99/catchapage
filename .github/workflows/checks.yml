@@ -6,25 +6,44 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      upload_release_artifacts:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   checks:
+    name: Checks (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          - { runner: ubuntu-24.04, target: linux-x64 }
+          - { runner: ubuntu-24.04-arm, target: linux-arm64, bun: linux-aarch64 }
+          - { runner: windows-2025, target: windows-x64 }
+          - { runner: windows-11-arm, target: windows-arm64, bun: windows-aarch64 }
+          - { runner: macos-15-intel, target: darwin-x64 }
+          - { runner: macos-15, target: darwin-arm64, bun: darwin-aarch64 }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
+    env:
+      CATCHAPAGE_TARGET: ${{ matrix.target }}
+      CATCHAPAGE_BUN_VERSION: "1.4.4"
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.4
+          bun-version: ${{ env.CATCHAPAGE_BUN_VERSION }}
+          bun-download-url: https://github.com/oven-sh/bun/releases/download/bun-v${{ env.CATCHAPAGE_BUN_VERSION }}/bun-${{ matrix.bun || matrix.target }}.zip
+      - name: Verify the native runtime
+        shell: bash
+        run: |
+          bun -e 'const os = process.platform === "win32" ? "windows" : process.platform; if (os + "-" + process.arch !== process.env.CATCHAPAGE_TARGET) throw new Error("The runner is using the wrong Bun architecture");'
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun run lint
@@ -65,3 +84,79 @@ jobs:
         run: bun --bun playwright install chromium
       - run: bun run test
       - run: bun run test:e2e
+      - run: bun run test:executable
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+      - name: Set up NSIS for Windows installers
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          if (!(Test-Path $compiler) -and !(Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Package the executable
+        shell: bash
+        run: python scripts/package-executable.py "$CATCHAPAGE_TARGET" --installer
+      - name: Verify the Debian installer payload
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          package=(dist/release/*.deb)
+          test "${#package[@]}" = 1
+          test "$(dpkg-deb --field "${package[0]}" Architecture)" = "$(dpkg --print-architecture)"
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          dpkg-deb --extract "${package[0]}" "$stage"
+          test -f "$stage/usr/share/applications/catchapage.desktop"
+          test "$("$stage/usr/bin/catchapage" --version)" = "Catchapage $(dpkg-deb --field "${package[0]}" Version)"
+      - name: Verify the macOS installer
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          package=(dist/release/*.pkg)
+          test "${#package[@]}" = 1
+          sudo installer -pkg "${package[0]}" -target /
+          version=$(bun -p 'require("./package.json").version')
+          test "$(/Applications/Catchapage.app/Contents/MacOS/Catchapage --version)" = "Catchapage $version"
+          codesign --verify --strict /Applications/Catchapage.app
+      - name: Verify Windows installation, replacement, and uninstall
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $package = @(Get-ChildItem dist/release/*-setup.exe)
+          if ($package.Count -ne 1) { throw 'Expected one Windows installer.' }
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $installDir = Join-Path $env:LOCALAPPDATA 'Programs\Catchapage'
+          $program = Join-Path $installDir 'Catchapage.exe'
+          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Catchapage.lnk'
+          $registry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Catchapage'
+          $dataDir = Join-Path $env:LOCALAPPDATA 'Catchapage'
+          $marker = Join-Path $dataDir 'installer-test-data'
+          New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+          Set-Content -Path $marker -Value preserved
+          foreach ($attempt in 1..2) {
+            $setup = Start-Process -FilePath $package[0].FullName -ArgumentList /S -Wait -PassThru
+            if ($setup.ExitCode -ne 0) { throw "Setup exited with $($setup.ExitCode)." }
+            if ((& $program --version) -ne "Catchapage $version" -or $LASTEXITCODE -ne 0) {
+              throw 'Unexpected installed program version.'
+            }
+            if (!(Test-Path $shortcut) -or (Get-ItemProperty $registry).DisplayVersion -ne $version) {
+              throw 'Setup did not register the launcher and uninstaller.'
+            }
+          }
+          $uninstall = Start-Process -FilePath (Join-Path $installDir 'Uninstall.exe') -ArgumentList /S -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0 -or (Test-Path $program) -or (Test-Path $shortcut) -or (Test-Path $registry)) {
+            throw 'Uninstall did not remove the installed application.'
+          }
+          if ((Get-Content $marker) -ne 'preserved') { throw 'User data did not survive.' }
+      - uses: actions/upload-artifact@v7
+        if: inputs.upload_release_artifacts
+        with:
+          name: catchapage-package-${{ matrix.target }}
+          path: dist/release/*
+          if-no-files-found: error
+          compression-level: 0

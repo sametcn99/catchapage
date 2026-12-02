@@ -1,10 +1,12 @@
 import { execFile } from "node:child_process"
-import { createHash } from "node:crypto"
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { createHash, randomUUID } from "node:crypto"
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { dirname, isAbsolute, join, resolve } from "node:path"
+import { setTimeout as delay } from "node:timers/promises"
 import { promisify } from "node:util"
 import type { Background } from "../model.js"
+import { applicationCommand } from "./runtime.js"
 import { LEASE_MS, type Store } from "./store.js"
 
 const exec = promisify(execFile)
@@ -19,6 +21,53 @@ export function defaultDataDir() {
   return join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "catchapage")
 }
 
+export async function installLinuxLauncher(executable: string) {
+  if (process.platform !== "linux")
+    throw new Error("Application menu installation is available on Linux.")
+  if (/[=%\r\n]/.test(executable)) {
+    throw new Error(
+      "Move the executable to a path without percent signs, equals signs, or line breaks.",
+    )
+  }
+  const dataHome = process.env.XDG_DATA_HOME
+  const directory = join(
+    dataHome && isAbsolute(dataHome) ? dataHome : join(homedir(), ".local", "share"),
+    "applications",
+  )
+  const path = join(directory, "catchapage.desktop")
+  const existing = await readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return ""
+    throw error
+  })
+  if (existing && !/^Name=Catchapage$/m.test(existing)) {
+    throw new Error(`Another launcher already uses ${path}.`)
+  }
+  // Desktop entry string escaping applies before Exec argument quoting.
+  const command = executable.replace(
+    /["\\$`]/g,
+    (character) => `\\\\${character === "\\" ? "\\\\" : character}`,
+  )
+  const content = `[Desktop Entry]
+Type=Application
+Name=Catchapage
+Comment=Capture web pages locally
+Exec="${command}"
+Icon=web-browser
+Terminal=false
+Categories=Network;
+StartupNotify=false
+`
+  await mkdir(directory, { recursive: true })
+  const temporary = join(directory, `.catchapage-${randomUUID()}.desktop.tmp`)
+  try {
+    await writeFile(temporary, content, { flag: "wx", mode: 0o644 })
+    await rename(temporary, path)
+  } finally {
+    await rm(temporary, { force: true })
+  }
+  return path
+}
+
 export function pidIsDead(pid: number) {
   try {
     process.kill(pid, 0)
@@ -27,6 +76,8 @@ export function pidIsDead(pid: number) {
     return (error as NodeJS.ErrnoException).code === "ESRCH"
   }
 }
+
+export const windowsUpdatePauseFile = (dataDir: string) => join(dataDir, "windows-update-paused")
 
 const xmlEntities: Record<string, string> = {
   "&": "&amp;",
@@ -47,11 +98,11 @@ export class WorkerService {
   private readonly args: string[]
   private readonly configPath: string
   private readonly guiDomain: string
-  readonly repair = "bun start --register-worker"
+  readonly repair: string
 
   constructor(
     readonly dataDir: string,
-    readonly entry: string,
+    readonly entry: string | null,
   ) {
     const platform = process.platform
     this.platform =
@@ -60,7 +111,8 @@ export class WorkerService {
         : "unsupported"
     const hash = createHash("sha256").update(resolve(dataDir)).digest("hex").slice(0, 12)
     this.name = `catchapage-${hash}`
-    this.args = [process.execPath, "--no-env-file", entry, "--worker", "--data-dir", dataDir]
+    this.args = applicationCommand(entry, "--worker", "--data-dir", dataDir)
+    this.repair = entry ? "bun start --register-worker" : `"${process.execPath}" --register-worker`
     this.guiDomain = `gui/${process.getuid?.() ?? 0}`
     this.configPath =
       platform === "linux"
@@ -118,7 +170,7 @@ WantedBy=default.target
     <RunOnlyIfIdle>false</RunOnlyIfIdle><WakeToRun>false</WakeToRun><ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
     <RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>
   </Settings>
-  <Actions Context="CurrentUser"><Exec><Command>${xml(this.args[0])}</Command><Arguments>${xml(this.args.slice(1).map(windowsQuote).join(" "))}</Arguments><WorkingDirectory>${xml(dirname(this.entry))}</WorkingDirectory></Exec></Actions>
+  <Actions Context="CurrentUser"><Exec><Command>${xml(this.args[0])}</Command><Arguments>${xml(this.args.slice(1).map(windowsQuote).join(" "))}</Arguments><WorkingDirectory>${xml(dirname(this.entry ?? process.execPath))}</WorkingDirectory></Exec></Actions>
 </Task>`
   }
 
@@ -200,6 +252,34 @@ WantedBy=default.target
       await run("schtasks.exe", ["/Delete", "/TN", this.name, "/F"]).catch(() => {})
       await rm(this.configPath, { force: true })
     }
+  }
+
+  async pauseForWindowsUpdate(store: Store) {
+    const pause = windowsUpdatePauseFile(this.dataDir)
+    await writeFile(pause, "", { mode: 0o600 })
+    try {
+      const lease = store.lease()
+      if (!lease) return
+      const deadline = Date.now() + 8000
+      while (!pidIsDead(lease.pid)) {
+        if (Date.now() >= deadline)
+          throw new Error("The background worker is still closing. Wait and try again.")
+        await delay(200)
+      }
+    } catch (error) {
+      await rm(pause, { force: true })
+      throw error
+    }
+  }
+
+  async resumeAfterWindowsUpdate() {
+    try {
+      await rm(windowsUpdatePauseFile(this.dataDir))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return
+      throw error
+    }
+    if (await readFile(this.configPath, "utf8").catch(() => "")) await this.install()
   }
 
   private async nativeStatus(): Promise<{ installed: boolean; running: boolean }> {

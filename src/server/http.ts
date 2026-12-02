@@ -8,7 +8,6 @@ import type { AddressInfo } from "node:net"
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import type { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
-import { devices as playwrightDevices } from "playwright"
 import { ZipFile } from "yazl"
 import { z } from "zod"
 import {
@@ -23,10 +22,12 @@ import { prepareContentBlocking } from "./content-blocking.js"
 import { localInstant } from "./schedule.js"
 import { trustedTargets, validateNetwork } from "./network.js"
 import { pidIsDead, registrationError, WorkerService } from "./platform.js"
+import { applicationCommand, browserRuntime, type ExecutableAssets } from "./runtime.js"
 import { HttpError, LEASE_MS, Store } from "./store.js"
-import { createUpdateChecker } from "./updates.js"
+import { createUpdateChecker, downloadUpdatePackage } from "./updates.js"
 
 const profilePayload = profileSchema.superRefine((profile, context) => {
+  const playwrightDevices = browserRuntime().devices
   for (const device of devices) {
     const name = profile.options[device].descriptor
     if (name && !Object.hasOwn(playwrightDevices, name)) {
@@ -162,22 +163,39 @@ const asciiAttachment = (name: string) =>
 export type WebOptions = {
   dataDir: string
   webDir: string
-  entry: string
+  entry: string | null
+  executable?: ExecutableAssets
+  updateRequest?: (url: string, options: RequestInit) => Promise<Response>
   port: number
 }
 
 export async function serve(options: WebOptions) {
-  await stat(join(options.webDir, "index.html")).catch(() => {
-    throw new Error("The interface has not been built. Run bun run setup.")
-  })
+  if (options.executable) {
+    if (!options.executable.web.has("index.html"))
+      throw new Error("The executable is missing its interface.")
+  } else {
+    await stat(join(options.webDir, "index.html")).catch(() => {
+      throw new Error("The interface has not been built. Run bun run setup.")
+    })
+  }
   const store = new Store(options.dataDir)
   const service = new WorkerService(options.dataDir, options.entry)
-  const checkUpdates = createUpdateChecker()
+  const checkUpdates = createUpdateChecker(options.updateRequest)
   let launchSecret = randomBytes(32).toString("hex")
   const launchExpires = Date.now() + 5 * 60000
   const session = randomBytes(32).toString("hex")
   let sessionExpires = 0
   const downloads = new Map<string, { pathname: string; search: string; expires: number }>()
+  let updateDownload:
+    | {
+        file: Awaited<ReturnType<typeof downloadUpdatePackage>>
+        ticket: string
+        expiresAt: number
+        expiry: ReturnType<typeof setTimeout>
+      }
+    | undefined
+  let transferringUpdate = false
+  let quittingForUpdate = false
   let origin = ""
   let installing: Promise<void> | undefined
 
@@ -192,15 +210,17 @@ export async function serve(options: WebOptions) {
     const lease = store.lease()
     if (lease?.persistent && Date.now() - lease.heartbeat < LEASE_MS && !pidIsDead(lease.pid))
       return
-    const subprocess = spawn(
-      process.execPath,
-      ["--no-env-file", options.entry, "--drain", "--data-dir", options.dataDir],
-      {
-        detached: true,
-        windowsHide: true,
-        stdio: "ignore",
-      },
+    const [command, ...args] = applicationCommand(
+      options.entry,
+      "--drain",
+      "--data-dir",
+      options.dataDir,
     )
+    const subprocess = spawn(command, args, {
+      detached: true,
+      windowsHide: true,
+      stdio: "ignore",
+    })
     subprocess.on("error", (error) => console.error(error.message))
     subprocess.unref()
   }
@@ -223,10 +243,19 @@ export async function serve(options: WebOptions) {
       const method = request.method ?? "GET"
       if (parts[0] !== "api") {
         if (method !== "GET") throw new HttpError(405, "Method not supported.")
-        const target =
-          parts[0] === "assets"
-            ? resolve(options.webDir, decodeURIComponent(url.pathname.slice(1)))
-            : join(options.webDir, "index.html")
+        const name =
+          parts[0] === "assets" ? decodeURIComponent(url.pathname.slice(1)) : "index.html"
+        if (options.executable) {
+          const file = options.executable.web.get(name)
+          if (!file) throw new HttpError(404, "File not found.")
+          response.setHeader(
+            "Content-Type",
+            staticTypes[extname(name)] ?? "application/octet-stream",
+          )
+          response.end(Buffer.from(await file.arrayBuffer()))
+          return
+        }
+        const target = resolve(options.webDir, name)
         if (!within(options.webDir, target)) throw new HttpError(404, "File not found.")
         await stat(target).catch(() => {
           throw new HttpError(404, "File not found.")
@@ -252,6 +281,28 @@ export async function serve(options: WebOptions) {
         return
       }
       const ticketId = method === "GET" ? url.searchParams.get("ticket") : null
+      if (
+        url.pathname === "/api/updates/package" &&
+        Date.now() < sessionExpires &&
+        updateDownload &&
+        Date.now() < updateDownload.expiresAt &&
+        ticketId === updateDownload.ticket
+      ) {
+        const { file, expiry } = updateDownload
+        clearTimeout(expiry)
+        updateDownload = undefined
+        transferringUpdate = true
+        try {
+          response.setHeader("Content-Type", "application/octet-stream")
+          response.setHeader("Content-Disposition", asciiAttachment(file.name))
+          response.setHeader("Content-Length", file.size)
+          await pipeline(createReadStream(file.path), response)
+        } finally {
+          transferringUpdate = false
+          await file.remove()
+        }
+        return
+      }
       const ticket = ticketId ? downloads.get(ticketId) : undefined
       if (ticketId && ticket && ticket.expires > Date.now() && url.pathname === ticket.pathname) {
         downloads.delete(ticketId)
@@ -260,8 +311,10 @@ export async function serve(options: WebOptions) {
         Date.now() >= sessionExpires ||
         !safeEqual(request.headers.authorization ?? "", `Bearer ${session}`)
       ) {
-        throw new HttpError(401, "Reopen the application with bun start.")
+        throw new HttpError(401, "Restart Catchapage and open its new launch link.")
       }
+      if (quittingForUpdate && method !== "GET")
+        throw new HttpError(409, "Catchapage is exiting for an update.")
 
       if (resource === "download-ticket" && method === "POST") {
         const { path } = parse(z.object({ path: z.string().max(250) }), await body(request))
@@ -294,7 +347,8 @@ export async function serve(options: WebOptions) {
           lists: store.entities("lists"),
           settings: store.settings(),
           platform: process.platform,
-          descriptors: Object.keys(playwrightDevices).sort(),
+          descriptors: Object.keys(browserRuntime().devices).sort(),
+          ...(options.executable ? { browserReady: await options.executable.browserReady() } : {}),
         })
         return
       }
@@ -342,6 +396,16 @@ export async function serve(options: WebOptions) {
       }
       if (resource === "settings" && key === "extension" && method === "POST") {
         await prepareContentBlocking(options.dataDir, AbortSignal.timeout(60000))
+        json(response, { ready: true })
+        return
+      }
+      if (resource === "settings" && key === "browser" && method === "POST" && options.executable) {
+        await options.executable.installBrowser(false).catch((error: unknown) => {
+          throw new HttpError(
+            502,
+            error instanceof Error ? error.message : "Chromium installation failed.",
+          )
+        })
         json(response, { ready: true })
         return
       }
@@ -397,6 +461,62 @@ export async function serve(options: WebOptions) {
           response,
           manual || store.settings().automaticUpdates ? await checkUpdates(manual) : null,
         )
+        return
+      }
+      if (resource === "updates" && key === "package" && !action && method === "POST") {
+        const { name } = parse(z.object({ name: z.string().max(160) }), await body(request))
+        if (transferringUpdate || updateDownload)
+          throw new HttpError(409, "An update download is already pending.")
+        transferringUpdate = true
+        const cancel = new AbortController()
+        const abort = () => cancel.abort()
+        response.once("close", abort)
+        try {
+          const asset = await checkUpdates.packageFor(name)
+          if (!asset)
+            throw new HttpError(409, "Check for updates again to get the current package.")
+          const file = await downloadUpdatePackage(
+            asset,
+            options.updateRequest,
+            cancel.signal,
+          ).catch((error) => {
+            throw new HttpError(502, error instanceof Error ? error.message : "Download failed.")
+          })
+          if (response.destroyed || Date.now() >= sessionExpires) {
+            await file.remove()
+            throw new HttpError(401, "Restart Catchapage and open its new launch link.")
+          }
+          const ticket = randomBytes(32).toString("hex")
+          const expiresAt = Math.min(Date.now() + 60000, sessionExpires)
+          const expiry = setTimeout(() => {
+            updateDownload = undefined
+            void file.remove().catch(console.error)
+          }, expiresAt - Date.now())
+          expiry.unref()
+          updateDownload = { file, ticket, expiresAt, expiry }
+          json(response, { url: `/api/updates/package?ticket=${ticket}` })
+        } finally {
+          response.off("close", abort)
+          transferringUpdate = false
+        }
+        return
+      }
+      if (resource === "updates" && key === "quit" && !action && method === "POST") {
+        if (transferringUpdate || updateDownload)
+          throw new HttpError(409, "Wait for the update package to finish downloading.")
+        if (store.hasWork())
+          throw new HttpError(409, "Wait for active and queued captures to finish before exiting.")
+        quittingForUpdate = true
+        try {
+          if (process.platform === "win32" && options.executable)
+            await service.pauseForWindowsUpdate(store)
+        } catch (error) {
+          quittingForUpdate = false
+          throw new HttpError(409, registrationError(error))
+        }
+        json(response, { ok: true })
+        server.close()
+        server.closeIdleConnections()
         return
       }
       if (resource === "overview" && !key && method === "GET") {
@@ -490,7 +610,15 @@ export async function serve(options: WebOptions) {
     throw error
   }
   origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
-  server.once("close", () => store.close())
+  server.once("close", () => {
+    store.close()
+    if (updateDownload) {
+      clearTimeout(updateDownload.expiry)
+      void updateDownload.file.remove().catch(console.error)
+    }
+  })
+  if (process.platform === "win32" && options.executable)
+    await service.resumeAfterWindowsUpdate().catch(console.error)
   if (store.hasWork() || store.hasMaintenance()) wakeWorker()
   return { server, link: `${origin}/#access=${launchSecret}` }
 }

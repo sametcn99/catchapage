@@ -1,6 +1,10 @@
 import assert from "node:assert/strict"
 import { test } from "bun:test"
-import { createUpdateChecker } from "../src/server/updates.js"
+import {
+  createUpdateChecker,
+  downloadUpdatePackage,
+  updatePackageSuffix,
+} from "../src/server/updates.js"
 
 test("release checker compares versions numerically and links to the configured public repository", async () => {
   const check = createUpdateChecker(
@@ -48,6 +52,55 @@ test("release checks share an in-flight request, cache results, and refresh on d
   time += 3600001
   assert.equal((await check()).status, "current")
   assert.equal(calls, 3)
+})
+
+test("platform match requires a published installer name, official URL and SHA-256 digest", async () => {
+  assert.equal(updatePackageSuffix("win32", "arm64", false), "windows-arm64-setup.exe")
+  assert.equal(updatePackageSuffix("darwin", "x64", false), "macos-x64.pkg")
+  assert.equal(updatePackageSuffix("linux", "arm64", true), "linux-arm64.deb")
+  assert.equal(updatePackageSuffix("linux", "x64", false), "linux-x64.zip")
+  assert.equal(updatePackageSuffix("linux", "ia32", true), undefined)
+  const name = "catchapage-v2.0.0-macos-x64.pkg"
+  const expected = {
+    name,
+    state: "uploaded",
+    size: 100,
+    browser_download_url: `https://github.com/sametcn99/catchapage/releases/download/v2.0.0/${name}`,
+    digest: `sha256:${"a".repeat(64)}`,
+  }
+  const check = (assets: unknown[]) =>
+    createUpdateChecker(
+      async () => Response.json({ tag_name: "v2.0.0", assets }),
+      "1.0.0",
+      Date.now,
+      "macos-x64.pkg",
+    )
+  const invalid = [
+    { ...expected, name: "catchapage-v2.0.0-macos-arm64.pkg" },
+    { ...expected, browser_download_url: "https://example.invalid/download" },
+    { ...expected, digest: null },
+    { ...expected, size: 0 },
+    { ...expected, state: "new" },
+  ]
+  assert.equal(await check(invalid).packageFor(name), undefined)
+  const asset = await check([...invalid, expected]).packageFor(name)
+  assert.ok(asset)
+  const requests: string[] = []
+  await assert.rejects(
+    downloadUpdatePackage(asset, async (url) => {
+      requests.push(url)
+      return Response.redirect("https://example.invalid/untrusted", 302)
+    }),
+    /unexpected download address/,
+  )
+  assert.deepEqual(requests, [expected.browser_download_url])
+  const cdn = "https://release-assets.githubusercontent.com/package"
+  await assert.rejects(
+    downloadUpdatePackage(asset, async (url) => {
+      return url === cdn ? new Response("partial data") : Response.redirect(cdn, 302)
+    }),
+    /SHA-256/,
+  )
 })
 
 test("GitHub failure, absence, and rate-limit responses do not prevent app startup", async () => {

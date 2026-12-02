@@ -3,12 +3,8 @@ import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promise
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { unzipSync } from "fflate"
-import {
-  type BrowserContext,
-  type BrowserContextOptions,
-  chromium,
-  type LaunchOptions,
-} from "playwright"
+import type { BrowserContext, BrowserContextOptions, LaunchOptions } from "playwright"
+import { browserRuntime } from "./runtime.js"
 
 const version = "2026.1127.1828"
 const downloadUrl = `https://github.com/uBlockOrigin/uBOL-home/releases/download/${version}/uBOLite_${version}.chromium.zip`
@@ -246,7 +242,7 @@ export async function openFilteredContext(
       await writeFile(path, name === genericCssScript ? fitChromiumSelectorLimit(bytes) : bytes)
     }
     signal.throwIfAborted()
-    context = await chromium.launchPersistentContext(join(directory, "profile"), {
+    context = await browserRuntime().chromium.launchPersistentContext(join(directory, "profile"), {
       ...options,
       channel: "chromium",
       timeout: Math.max(1, deadline - Date.now()),

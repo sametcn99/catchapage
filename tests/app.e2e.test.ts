@@ -224,6 +224,7 @@ test("the app stays dark with a light system preference and displays GitHub upda
   const server = await web(root)
   const browser = await chromium.launch()
   const releaseUrl = "https://github.com/sametcn99/catchapage/releases/tag/v1.1.0"
+  const installer = "catchapage-v1.1.0-linux-x64.deb"
   try {
     const page = await browser.newPage({ colorScheme: "light" })
     page.setDefaultTimeout(6000)
@@ -239,9 +240,24 @@ test("the app stays dark with a light system preference and displays GitHub upda
             currentVersion: "1.0.0",
             latestVersion: manual ? "1.0.0" : "1.1.0",
             releaseUrl,
+            ...(manual ? {} : { package: { name: installer } }),
             checkedAt: Date.now(),
           },
         })
+      },
+    )
+    await page.route(
+      (url) => url.pathname === "/api/updates/package",
+      async (route) => {
+        if (route.request().method() === "POST") {
+          assert.deepEqual(route.request().postDataJSON(), { name: installer })
+          await route.fulfill({ json: { url: "/api/updates/package?ticket=fixture" } })
+        } else {
+          await route.fulfill({
+            headers: { "Content-Disposition": `attachment; filename="${installer}"` },
+            body: "installer",
+          })
+        }
       },
     )
     await page.goto(server.link)
@@ -260,6 +276,10 @@ test("the app stays dark with a light system preference and displays GitHub upda
     const release = page.getByRole("link", { name: "View release" })
     await release.waitFor()
     assert.equal(await release.getAttribute("href"), releaseUrl)
+    const download = page.waitForEvent("download")
+    await page.getByRole("button", { name: "Download installer" }).click()
+    assert.equal((await download).suggestedFilename(), installer)
+    await page.getByRole("button", { name: "Exit Catchapage" }).waitFor()
     await page.getByRole("button", { name: "Check for updates" }).click()
     await page.getByText("You’re up to date.", { exact: false }).waitFor()
     assert.equal(await banner.count(), 0)

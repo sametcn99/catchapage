@@ -31,6 +31,7 @@ import {
   statuses,
 } from "../model.js"
 import {
+  BrowserSetup,
   type Catalog,
   DownloadLink,
   Empty,
@@ -288,7 +289,7 @@ export function Runs({ query }: { query: string }) {
 }
 
 export function StartCapture() {
-  const { data, error } = useData<Catalog>("/catalog")
+  const { data, error, refresh } = useData<Catalog>("/catalog")
   const action = useAction()
   const [profile, setProfile] = useState("")
   const [list, setList] = useState("")
@@ -298,10 +299,12 @@ export function StartCapture() {
     <>
       <PageTitle title="New capture">Choose a saved profile and URL list.</PageTitle>
       <ErrorBox>{error || action.error}</ErrorBox>
+      {data?.browserReady === false && <BrowserSetup ready={false} onReady={refresh} />}
       <form
         className="card form compact-form"
         onSubmit={(event) => {
           event.preventDefault()
+          if (data?.browserReady === false) return
           void action.run(async () => {
             const run = await api<{ id: string }>("/runs", "POST", { profileId, listId })
             navigate(`/runs/${run.id}`)
@@ -344,7 +347,7 @@ export function StartCapture() {
           <button
             type="submit"
             className="button primary"
-            disabled={action.busy || !profileId || !listId}
+            disabled={action.busy || !profileId || !listId || data?.browserReady === false}
           >
             <Camera size={17} /> Start capture
           </button>

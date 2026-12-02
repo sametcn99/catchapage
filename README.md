@@ -37,6 +37,32 @@ Catchapage opens a list of URLs in Chromium and saves full-page PNGs, HTML snaps
 
 ## Install and start
 
+### Install Catchapage
+
+Choose an installer for your operating system and processor from [GitHub Releases](https://github.com/sametcn99/catchapage/releases/latest).
+
+| Platform | Installer suffix | Install and launch |
+| --- | --- | --- |
+| Windows 11 | `windows-x64-setup.exe` or `windows-arm64-setup.exe` | Run Setup for the current user. Open Catchapage from Start. |
+| macOS 14+ | `macos-x64.pkg` for Intel or `macos-arm64.pkg` for Apple silicon | Open the installer, then launch Catchapage from Applications. |
+| Debian and Ubuntu | `linux-x64.deb` or `linux-arm64.deb` | Open with your package installer, or run `sudo apt install ./<downloaded-file>.deb`. Open Catchapage from your application menu. |
+
+On Linux distributions with glibc that use another package manager, extract the `linux-x64.zip` or `linux-arm64.zip` to a permanent folder and run `./Catchapage --install-launcher` once. The application appears in your menu. Portable ZIPs are available for Windows and macOS too. Extract the Windows ZIP and open `Catchapage.exe`. On macOS, move the extracted `Catchapage.app` to Applications and open it.
+
+The standalone build includes the app, the browser-based interface, and the Bun runtime. In the local interface, select **Install Chromium** in **New capture** or **Settings** to download the capture browser once. Chromium is stored under the Catchapage data directory. You can also pass `--install-browser` to the executable. On Linux, add `--with-deps` if you need Chromium's system libraries. Windows on Arm runs the Catchapage executable natively and Playwright's Chromium through Windows x64 emulation.
+
+Windows installers are unsigned. macOS apps use ad hoc signing and the macOS installer is distributed without Apple signing or notarization. Windows SmartScreen or macOS Gatekeeper may require approval according to your device’s security policy. The release includes `SHA256SUMS` for the installers and ZIPs.
+
+To build an executable locally, run `bun install --frozen-lockfile` and then `bun run executable`. The file appears in `dist/executables/`. Build for another platform with `bun run executable --target bun-windows-x64` or `bun run executable --target bun-darwin-arm64`. Run `python scripts/package-executable.py <target> --installer` to make a portable ZIP and an installer in `dist/release/`. Use NSIS for Windows, macOS with Xcode command-line tools for macOS, and `dpkg-deb` for Debian/Ubuntu.
+
+### Update an installation
+
+Open **Settings → Software updates** to check for updates and download the verified package for your device. Once the browser finishes downloading, select **Exit Catchapage** and run the installer. On portable Linux, extract the new executable over the old one to retain your menu shortcut. You can turn automatic checks off in Settings and use **Check for updates** whenever you want.
+
+Settings, schedules, and captures live in your data folder and survive installation and updates. On Windows, **Exit Catchapage** waits for its worker to stop, and opening the app again resumes scheduling. If Setup still reports the executable is in use, close any other copy of Catchapage before retrying. On macOS and Linux, relaunch the app and select **Register again** in **Schedules** to restart the worker on the new version. Also select **Register again** after switching from the source build or moving a portable executable to point schedules at the new location.
+
+### Source checkout and prebuilt ZIP
+
 Use Bun 1.4.4 or newer on Linux, Windows, or macOS. Run these commands from the application directory.
 
 ```sh
@@ -47,7 +73,7 @@ bun start
 
 Setup builds the app and installs Playwright Chromium. On Linux, if browser system libraries are missing, run `bun --bun playwright install --with-deps chromium`. The app listens at `http://127.0.0.1:4318` by default. If the browser does not open automatically, use the link printed in the terminal. To use another port and open it manually, run `bun start --port 4320 --no-open`.
 
-For the prebuilt [release ZIP](https://github.com/sametcn99/catchapage/releases/latest), extract it and run:
+The release ZIP without a platform suffix is the prebuilt package for Bun. Extract it and run:
 
 ```sh
 bun install --production --frozen-lockfile
@@ -55,7 +81,7 @@ bun --bun playwright install chromium
 bun start
 ```
 
-Check for new versions in **Settings → Software updates**. Catchapage checks GitHub Releases on startup and links to the latest release when an update is available.
+Use **Settings → Software updates → View release** to find the latest prebuilt ZIP for Bun.
 
 ## Capture pages
 
@@ -108,7 +134,7 @@ The system registration uses the absolute paths to the application and Bun. If e
 bun start --register-worker
 ```
 
-To remove the background worker registration, run `bun start --unregister-worker`. Your database and captures stay on disk.
+To remove the background worker registration, run `bun start --unregister-worker` or pass `--unregister-worker` to the standalone executable. Your database and captures stay on disk.
 
 ## Verify
 

@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto"
-import { createWriteStream } from "node:fs"
+import { createWriteStream, existsSync } from "node:fs"
 import { mkdir, rename, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { finished } from "node:stream/promises"
 import { setTimeout as delay } from "node:timers/promises"
 import { defaultStorage } from "../model.js"
 import { executeCapture, recoverPublished, redactMessage, runArtifact } from "./capture.js"
-import { pidIsDead } from "./platform.js"
+import { pidIsDead, windowsUpdatePauseFile } from "./platform.js"
 import { type ArtifactFile, LEASE_MS, Store, type Snapshot } from "./store.js"
 
 async function manifest(store: Store, runId: string, directory: string, hasLog: boolean) {
@@ -121,8 +121,10 @@ export async function worker(dataDir: string, persistent: boolean) {
   let timer: ReturnType<typeof setInterval> | undefined
   let acquired = false
   let leaseLost = false
+  const pause = windowsUpdatePauseFile(dataDir)
+  const updating = () => process.platform === "win32" && existsSync(pause)
   try {
-    while (!quitting.signal.aborted) {
+    while (!quitting.signal.aborted && !updating()) {
       acquired = store.acquire(token, persistent, pidIsDead)
       if (acquired) break
       const lease = store.lease()
@@ -153,7 +155,7 @@ export async function worker(dataDir: string, persistent: boolean) {
       }
     }
     let previous = Date.now()
-    if (persistent) store.planDue(previous, previous)
+    if (persistent && !updating()) store.planDue(previous, previous)
     timer = setInterval(() => {
       try {
         const now = Date.now()
@@ -162,7 +164,8 @@ export async function worker(dataDir: string, persistent: boolean) {
           quitting.abort()
           return
         }
-        if (persistent) store.planDue(now, now - previous > 10000 ? now : previous + 1)
+        if (persistent && !updating())
+          store.planDue(now, now - previous > 10000 ? now : previous + 1)
         previous = now
       } catch (error) {
         console.error(error)
@@ -171,7 +174,7 @@ export async function worker(dataDir: string, persistent: boolean) {
 
     let emptyPasses = 0
     let maintenanceAt = 0
-    while (!quitting.signal.aborted) {
+    while (!quitting.signal.aborted && !updating()) {
       const now = Date.now()
       if (now >= maintenanceAt) {
         maintenanceAt = now + 60000

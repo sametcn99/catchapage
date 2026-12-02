@@ -227,7 +227,7 @@ function Dashboard() {
 
 function App() {
   const route = useRoute()
-  const updates = useData<UpdateInfo>("/updates")
+  const updates = useData<UpdateInfo | null>("/updates")
   const refresh = useAction()
   const [manual, setManual] = useState<UpdateInfo>()
   const update = manual ?? updates.data
@@ -330,7 +330,7 @@ async function start() {
       <main className="auth-error">
         <Brand />
         <PageTitle title="Local session required">
-          Run <code>bun start</code> in a terminal and open the link it prints.
+          Restart Catchapage and open its new launch link.
         </PageTitle>
         <ErrorBox>{(error as Error).message}</ErrorBox>
       </main>,

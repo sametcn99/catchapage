@@ -328,7 +328,12 @@ export type Background = {
 }
 
 export type UpdateInfo = { currentVersion: string; checkedAt: number } & (
-  | { status: "available" | "current"; latestVersion: string; releaseUrl: string }
+  | {
+      status: "available" | "current"
+      latestVersion: string
+      releaseUrl: string
+      package?: { name: string }
+    }
   | { status: "unpublished" }
   | { status: "error"; message: string }
 )

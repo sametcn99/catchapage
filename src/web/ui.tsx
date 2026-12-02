@@ -16,6 +16,37 @@ export type Catalog = {
   settings: Settings
   descriptors: string[]
   platform?: string
+  browserReady?: boolean
+}
+
+export function BrowserSetup({ ready, onReady }: { ready: boolean; onReady: () => void }) {
+  const action = useAction()
+  return (
+    <section className="card form-section">
+      <h2>Capture browser</h2>
+      <p>{ready ? "Chromium is installed." : "Download Chromium once to capture pages."}</p>
+      <div className="form-actions">
+        <button
+          type="button"
+          className="button secondary"
+          disabled={action.busy}
+          onClick={() =>
+            void action.run(async () => {
+              await api("/settings/browser", "POST")
+              onReady()
+            })
+          }
+        >
+          {action.busy
+            ? "Installing Chromium…"
+            : ready
+              ? "Check Chromium installation"
+              : "Install Chromium"}
+        </button>
+      </div>
+      <ErrorBox>{action.error}</ErrorBox>
+    </section>
+  )
 }
 
 const sessionKey = "catchapage-session"

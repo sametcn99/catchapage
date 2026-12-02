@@ -1,4 +1,6 @@
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
+import { once } from "node:events"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -8,9 +10,12 @@ import {
   type RunDetail,
   type Schedule,
   type ScheduleItem,
+  type UpdateInfo,
   defaultProfile,
 } from "../src/model.js"
+import { serve } from "../src/server/http.js"
 import { Store } from "../src/server/store.js"
+import { updatePackageSuffix } from "../src/server/updates.js"
 import { fixture, until } from "./fixtures.js"
 import { session, web } from "./web-fixture.js"
 
@@ -39,6 +44,71 @@ async function createList(request: LocalRequest, name: string, url: string) {
     201,
   )
 }
+
+test("the update API authenticates, verifies installers and issues a one-use browser download", async () => {
+  const root = await mkdtemp(join(tmpdir(), "catchapage-update-api-"))
+  const suffix = updatePackageSuffix(process.platform, process.arch, true)
+  const portable = updatePackageSuffix(process.platform, process.arch, false)
+  const tag = "v99.0.0"
+  const bytes = Buffer.from("example update package")
+  const assets = Array.from(new Set([suffix, portable]), (target) => {
+    const name = `catchapage-${tag}-${target}`
+    return {
+      name,
+      size: bytes.length,
+      state: "uploaded",
+      browser_download_url: `https://github.com/sametcn99/catchapage/releases/download/${tag}/${name}`,
+      digest: `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
+    }
+  })
+  let payload = Buffer.alloc(bytes.length)
+  const { server, link } = await serve({
+    dataDir: root,
+    webDir: join(import.meta.dir, "../dist/web"),
+    entry: "",
+    port: 0,
+    async updateRequest(url) {
+      if (url.endsWith("/releases/latest")) return Response.json({ tag_name: tag, assets })
+      assert.ok(assets.some((item) => item.browser_download_url === url))
+      return new Response(payload)
+    },
+  })
+  const origin = new URL(link).origin
+  const endpoint = `${origin}/api/updates/package`
+  const closed = once(server, "close")
+  try {
+    const request = await session({ link, origin })
+    assert.equal((await fetch(endpoint)).status, 401)
+    assert.equal((await fetch(endpoint, { method: "POST" })).status, 403)
+    const update = await expectResponse<UpdateInfo>(await request("/updates?refresh=1"), 200)
+    assert.equal(update.status, "available")
+    assert.ok(update.package)
+    const { name } = update.package
+    await expectResponse(await request("/updates/package", "POST", { name: "foreign.exe" }), 409)
+    const mismatch = await expectResponse<{ error: string }>(
+      await request("/updates/package", "POST", { name }),
+      502,
+    )
+    assert.match(mismatch.error, /SHA-256/)
+    payload = Buffer.from(bytes)
+    const { url } = await expectResponse<{ url: string }>(
+      await request("/updates/package", "POST", { name }),
+      200,
+    )
+    const download = await fetch(`${origin}${url}`)
+    assert.equal(download.status, 200)
+    assert.equal(download.headers.get("Content-Disposition"), `attachment; filename="${name}"`)
+    assert.deepEqual(Buffer.from(await download.arrayBuffer()), bytes)
+    assert.equal((await fetch(`${origin}${url}`)).status, 401)
+    await expectResponse(await request("/updates/quit", "POST"), 200)
+    await closed
+  } finally {
+    server.close()
+    server.closeAllConnections()
+    await closed
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
 test("schedule API reports invalid local times without changing existing drafts", async () => {
   const root = await mkdtemp(join(tmpdir(), "catchapage-api-schedule-"))

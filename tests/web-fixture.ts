@@ -5,13 +5,25 @@ import { until } from "./fixtures.js"
 
 export const mainFile = fileURLToPath(new URL("../dist/server/main.js", import.meta.url))
 
-export async function web(dataDir: string) {
+export async function web(
+  dataDir: string,
+  portable?: { executable: string; cwd: string; env: NodeJS.ProcessEnv },
+) {
   const child = spawn(
-    process.execPath,
-    ["--no-env-file", mainFile, "--no-open", "--port", "0", "--data-dir", dataDir],
+    portable?.executable ?? process.execPath,
+    [
+      ...(portable ? [] : ["--no-env-file", mainFile]),
+      "--no-open",
+      "--port",
+      "0",
+      "--data-dir",
+      dataDir,
+    ],
     {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
+      cwd: portable?.cwd,
+      env: portable?.env,
     },
   )
   let stdout = ""
@@ -40,7 +52,7 @@ export async function web(dataDir: string) {
   return { link, origin: new URL(link).origin, stop }
 }
 
-export async function session(server: Awaited<ReturnType<typeof web>>) {
+export async function session(server: { origin: string; link: string }) {
   const token = new URLSearchParams(new URL(server.link).hash.slice(1)).get("access")
   const bootstrap = await fetch(`${server.origin}/api/session`, {
     method: "POST",

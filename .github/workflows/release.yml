@@ -14,6 +14,8 @@ concurrency:
 jobs:
   checks:
     uses: ./.github/workflows/checks.yml
+    with:
+      upload_release_artifacts: true
 
   publish:
     needs: checks
@@ -33,16 +35,50 @@ jobs:
           bun -e 'const {version} = await Bun.file("package.json").json(); if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version) || process.env.GITHUB_REF_NAME !== `v${version}`) throw new Error("Tag and package version must match.");'
       - run: bun install --frozen-lockfile
       - run: bun run build
-      - name: Package the prebuilt app
+      - name: Package the prebuilt app for Bun
         run: |
-          archive="catchapage-${GITHUB_REF_NAME}.zip"
+          mkdir -p release-assets
+          archive="release-assets/catchapage-${GITHUB_REF_NAME}.zip"
           python3 -m zipfile -c "$archive" dist package.json bun.lock bunfig.toml README.md LICENSE docs
           python3 -m zipfile -t "$archive"
-          sha256sum "$archive" > SHA256SUMS
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: catchapage-package-*
+          path: release-assets
+          merge-multiple: true
       - name: Publish the GitHub release
+        working-directory: release-assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "catchapage-${GITHUB_REF_NAME}.zip" SHA256SUMS \
+          assets=("catchapage-${GITHUB_REF_NAME}.zip")
+          for target in linux-x64 linux-arm64 windows-x64 windows-arm64 macos-x64 macos-arm64; do
+            base="catchapage-${GITHUB_REF_NAME}-${target}"
+            archive="$base.zip"
+            test -s "$archive"
+            python3 -m zipfile -t "$archive"
+            case "$target" in
+              linux-*) installer="$base.deb" ;;
+              macos-*) installer="$base.pkg" ;;
+              windows-*) installer="$base-setup.exe" ;;
+            esac
+            test -s "$installer"
+            assets+=("$archive" "$installer")
+          done
+          sha256sum "${assets[@]}" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          notes=$(mktemp)
+          cat > "$notes" <<'EOF'
+          ## Install Catchapage
+
+          - **Windows:** Run the x64 or ARM64 Setup executable, then open Catchapage from Start.
+          - **macOS:** Open the Intel or Apple silicon package, then open Catchapage from Applications.
+          - **Debian and Ubuntu:** Open the x64 or ARM64 Debian package with your package installer, then launch Catchapage from your application menu.
+
+          Portable ZIPs and SHA-256 checksums are included. The Windows installer is unsigned and the macOS installer ships without Apple notarization. On first use, install Chromium from Settings.
+
+          Open **Settings → Software updates** to download a verified package when a newer version is available. Exit Catchapage and open the downloaded installer to apply it.
+          EOF
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" SHA256SUMS \
             --verify-tag --title "Catchapage $GITHUB_REF_NAME" --generate-notes --latest \
-            --notes "Download the prebuilt ZIP, extract it, and follow the release installation steps in the bundled README."
+            --notes-file "$notes"

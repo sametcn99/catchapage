@@ -2,14 +2,12 @@ import { randomUUID } from "node:crypto"
 import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises"
 import { basename, dirname, join } from "node:path"
 import { setTimeout as wait } from "node:timers/promises"
-import {
-  type BrowserContext,
-  type BrowserContextOptions,
-  type LaunchOptions,
-  type Page,
-  type Response,
-  chromium,
-  devices as registry,
+import type {
+  BrowserContext,
+  BrowserContextOptions,
+  LaunchOptions,
+  Page,
+  Response,
 } from "playwright"
 import {
   type ArtifactKind,
@@ -29,6 +27,7 @@ import {
 } from "./content-blocking.js"
 import { isolatedChromium } from "./isolation.js"
 import { captureProxy } from "./network.js"
+import { browserRuntime, isExecutable } from "./runtime.js"
 import type { ArtifactFile, Snapshot, Store } from "./store.js"
 
 type Result = Omit<Capture, "id" | "device" | "url" | "artifacts">
@@ -41,6 +40,7 @@ type OpenContext = (
 ) => Promise<CaptureContext>
 
 export function contextOptions(device: Device, profile: Profile): BrowserContextOptions {
+  const registry = browserRuntime().devices
   const input = profile.options[device]
   const descriptor = input.descriptor ? registry[input.descriptor] : undefined
   if (input.descriptor && (!descriptor || !Object.hasOwn(registry, input.descriptor))) {
@@ -97,6 +97,11 @@ const temporaryNetwork = (error: unknown) =>
 
 function captureLaunchError(error: unknown): never {
   const message = String(error)
+  if (isExecutable && /Executable doesn't exist|playwright install/i.test(message)) {
+    throw new Error("Install Chromium from Catchapage Settings before starting a capture.", {
+      cause: error,
+    })
+  }
   if (/unshare:.*(?:not permitted|permission denied)/i.test(message)) {
     throw new Error(
       "The operating system blocked Linux namespace isolation. Configure namespace access for the background worker before retrying.",
@@ -469,7 +474,7 @@ export async function executeCapture(
     const blocking = snapshot.profile.capture.contentBlocking
     const browser = blocking
       ? undefined
-      : await chromium.launch(launchOptions).catch(captureLaunchError)
+      : await browserRuntime().chromium.launch(launchOptions).catch(captureLaunchError)
     try {
       let openContext: OpenContext
       if (browser) {

@@ -1,5 +1,7 @@
-import { ArrowUpRight, RefreshCw } from "lucide-react"
+import { ArrowUpRight, Download, RefreshCw } from "lucide-react"
+import { useState } from "react"
 import type { UpdateInfo } from "../model.js"
+import { api, ErrorBox, useAction } from "./ui.js"
 
 export function UpdatesCard({
   update,
@@ -7,11 +9,18 @@ export function UpdatesCard({
   refresh,
   error,
 }: {
-  update?: UpdateInfo
+  update?: UpdateInfo | null
   busy: boolean
   refresh: () => void
   error?: string
 }) {
+  const download = useAction()
+  const quit = useAction()
+  const [downloaded, setDownloaded] = useState("")
+  const [closed, setClosed] = useState(false)
+  const packageName = update?.status === "available" ? update.package?.name : undefined
+  const packageIsZip = packageName?.endsWith(".zip")
+  const ready = packageName && downloaded === packageName
   const description =
     update?.status === "available"
       ? `Version ${update.latestVersion} is available.`
@@ -21,7 +30,10 @@ export function UpdatesCard({
           ? "GitHub has no published release yet."
           : update?.status === "error"
             ? update.message
-            : error || "Checking GitHub Releases…"
+            : error ||
+              (update === null && !busy
+                ? "Automatic checks are off. You can check manually."
+                : "Checking GitHub Releases…")
   return (
     <section className="card helper-card">
       <div className="item-icon">
@@ -33,16 +45,82 @@ export function UpdatesCard({
           {update && `Installed v${update.currentVersion} · `}
           {description}
         </p>
+        {ready && (
+          <p aria-live="polite">
+            {closed
+              ? "Catchapage has closed. You can close this tab."
+              : "The package was verified and sent to your browser. Wait for the download, then exit Catchapage."}{" "}
+            {packageIsZip
+              ? "Extract the new executable over the existing one."
+              : "Open the downloaded package to install the update."}
+          </p>
+        )}
+        <ErrorBox>{download.error || quit.error}</ErrorBox>
       </div>
       <div className="update-actions">
-        {update?.status === "available" && (
-          <a className="button primary" href={update.releaseUrl} target="_blank" rel="noreferrer">
-            View release <ArrowUpRight size={16} />
-          </a>
+        {!closed && (
+          <>
+            {packageName && (
+              <button
+                type="button"
+                className="button primary"
+                disabled={busy || download.busy || quit.busy}
+                onClick={() =>
+                  void download.run(async () => {
+                    const { url } = await api<{ url: string }>("/updates/package", "POST", {
+                      name: packageName,
+                    })
+                    const anchor = document.createElement("a")
+                    anchor.href = url
+                    anchor.download = packageName
+                    anchor.click()
+                    setDownloaded(packageName)
+                  })
+                }
+              >
+                <Download size={16} />
+                {download.busy
+                  ? "Verifying…"
+                  : packageIsZip
+                    ? "Download package"
+                    : "Download installer"}
+              </button>
+            )}
+            {ready && (
+              <button
+                type="button"
+                className="button secondary"
+                disabled={download.busy || quit.busy}
+                onClick={() =>
+                  void quit.run(async () => {
+                    await api("/updates/quit", "POST")
+                    setClosed(true)
+                  })
+                }
+              >
+                Exit Catchapage
+              </button>
+            )}
+            {update?.status === "available" && (
+              <a
+                className="button secondary"
+                href={update.releaseUrl}
+                target="_blank"
+                rel="noreferrer"
+              >
+                View release <ArrowUpRight size={16} />
+              </a>
+            )}
+            <button
+              type="button"
+              className="button secondary"
+              disabled={busy || download.busy}
+              onClick={refresh}
+            >
+              {busy ? "Checking…" : "Check for updates"}
+            </button>
+          </>
         )}
-        <button type="button" className="button secondary" disabled={busy} onClick={refresh}>
-          {busy ? "Checking…" : "Check for updates"}
-        </button>
       </div>
     </section>
   )

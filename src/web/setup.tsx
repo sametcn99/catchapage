@@ -25,6 +25,7 @@ import {
   devices,
 } from "../model.js"
 import {
+  BrowserSetup,
   type Catalog,
   Empty,
   ErrorBox,
@@ -925,11 +926,14 @@ function OutputForm({ initial }: { initial: string }) {
 }
 
 export function SettingsPage({ updates }: { updates: ReactNode }) {
-  const { data, error } = useData<Catalog>("/catalog")
+  const { data, error, refresh } = useData<Catalog>("/catalog")
   return (
     <>
       <PageTitle title="Settings">Manage Catchapage’s local settings.</PageTitle>
       <ErrorBox>{error}</ErrorBox>
+      {data?.browserReady !== undefined && (
+        <BrowserSetup ready={data.browserReady} onReady={refresh} />
+      )}
       {data && <OutputForm initial={data.settings.outputRoot} />}
       {data && <PrivacyForm initial={data.settings} />}
       {updates}

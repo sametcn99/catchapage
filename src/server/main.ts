@@ -3,7 +3,9 @@ import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
 import { serve } from "./http.js"
-import { defaultDataDir, WorkerService } from "./platform.js"
+import { defaultDataDir, installLinuxLauncher, WorkerService } from "./platform.js"
+import { isExecutable, prepareExecutable } from "./runtime.js"
+import { installedVersion } from "./updates.js"
 import { worker } from "./worker.js"
 
 async function main() {
@@ -16,10 +18,31 @@ async function main() {
       drain: { type: "boolean" },
       "register-worker": { type: "boolean" },
       "unregister-worker": { type: "boolean" },
+      "install-browser": { type: "boolean" },
+      "install-launcher": { type: "boolean" },
+      "with-deps": { type: "boolean" },
+      version: { type: "boolean" },
     },
   })
+  if (values.version) {
+    console.log(`Catchapage ${installedVersion}`)
+    return
+  }
+  if (values["install-launcher"]) {
+    if (!isExecutable)
+      throw new Error("Use the standalone executable to install the application launcher.")
+    console.log(`Catchapage launcher: ${await installLinuxLauncher(process.execPath)}`)
+    return
+  }
   const dataDir = resolve(values["data-dir"] ?? defaultDataDir())
-  const entry = fileURLToPath(import.meta.url)
+  const executable = await prepareExecutable(dataDir)
+  if (values["install-browser"]) {
+    if (!executable) throw new Error("Use bun run setup in a source checkout.")
+    await executable.installBrowser(Boolean(values["with-deps"]))
+    return
+  }
+  if (values["with-deps"]) throw new Error("--with-deps requires --install-browser.")
+  const entry = executable ? null : fileURLToPath(import.meta.url)
   if (values.worker || values.drain) {
     await worker(dataDir, Boolean(values.worker))
     return
@@ -38,7 +61,8 @@ async function main() {
   const { server, link } = await serve({
     dataDir,
     entry,
-    webDir: join(dirname(entry), "..", "web"),
+    webDir: entry ? join(dirname(entry), "..", "web") : "",
+    executable,
     port,
   })
   console.log(`Catchapage: ${link}`)
