@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { browserRuntime } from "./runtime.js"
+import { browserRuntime, systemChromium } from "./runtime.js"
 
 const quote = (value: string) => `'${value.replaceAll("'", "'\"'\"'")}'`
 
@@ -45,7 +45,7 @@ export async function isolatedChromium() {
     const root = join(directory, "root")
     const setup = join(directory, "setup")
     await mkdir(root, { mode: 0o700 })
-    const browser = browserRuntime().chromium.executablePath()
+    const browser = systemChromium() ?? browserRuntime().chromium.executablePath()
     const launch = [
       "/usr/bin/env",
       "-i",
@@ -87,7 +87,7 @@ exec ${launch} "$@"
       "-e",
       bridge,
       "/bridge.sock",
-      "/browser/chrome",
+      systemChromium() ?? "/browser/chrome",
     ]
       .map(quote)
       .join(" ")

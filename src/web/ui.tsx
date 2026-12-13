@@ -1,3 +1,4 @@
+import { get, set } from "idb-keyval"
 import { type AnchorHTMLAttributes, type ReactNode, useEffect, useState } from "react"
 import { ArrowRight, CircleAlert, Monitor, Smartphone, Tablet } from "lucide-react"
 import {
@@ -7,6 +8,7 @@ import {
   type Settings,
   type Status,
   type UrlList,
+  mergeLists,
   statusLabels,
 } from "../model.js"
 
@@ -17,6 +19,50 @@ export type Catalog = {
   descriptors: string[]
   platform?: string
   browserReady?: boolean
+}
+
+export function ListPicker({
+  lists,
+  selected,
+  onChange,
+}: {
+  lists: Catalog["lists"]
+  selected: string[]
+  onChange: (ids: string[]) => void
+}) {
+  const byId = new Map(lists.map((list) => [list.id, list]))
+  const count = mergeLists(selected.flatMap((id) => byId.get(id) ?? [])).entries.length
+  return (
+    <fieldset className="list-picker">
+      <legend className="required-group">URL lists</legend>
+      <div className="list-options">
+        {lists.map((list) => (
+          <label key={list.id} className="check">
+            <input
+              type="checkbox"
+              checked={selected.includes(list.id)}
+              onChange={(event) =>
+                onChange(
+                  event.target.checked
+                    ? [...selected, list.id]
+                    : selected.filter((id) => id !== list.id),
+                )
+              }
+            />
+            <span>{list.name}</span>
+            <small>
+              {list.entries.length} {list.entries.length === 1 ? "URL" : "URLs"}
+            </small>
+          </label>
+        ))}
+      </div>
+      <small role="status">
+        {selected.length
+          ? `${selected.length} selected · ${count} ${count === 1 ? "page" : "pages"} per device`
+          : "Select at least one URL list."}
+      </small>
+    </fieldset>
+  )
 }
 
 export function BrowserSetup({ ready, onReady }: { ready: boolean; onReady: () => void }) {
@@ -51,8 +97,51 @@ export function BrowserSetup({ ready, onReady }: { ready: boolean; onReady: () =
 
 const sessionKey = "catchapage-session"
 
-export function setSession(token: string) {
+const resumeKey = "catchapage-resume-key"
+const encoder = new TextEncoder()
+
+export async function setSession(token: string) {
   sessionStorage.setItem(sessionKey, token)
+  // Keep the bearer token tab-local. Only a non-exportable signing key survives tab closure.
+  try {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      encoder.encode(token),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    )
+    await set(resumeKey, key)
+  } catch {
+    // Storage restrictions should not prevent use of the original launch link.
+  }
+}
+
+export async function resumeSession() {
+  if (sessionStorage.getItem(sessionKey)) {
+    const response = await authenticatedFetch("/api/overview")
+    if (response.ok) return
+    if (response.status !== 401) throw new Error("Could not reach the local workspace.")
+    sessionStorage.removeItem(sessionKey)
+  }
+  const key = await get<CryptoKey>(resumeKey).catch(() => undefined)
+  if (!key) throw new Error("This browser has no saved session for this workspace.")
+  const { challenge } = await api<{ challenge: string }>("/session/challenge", "POST", {})
+  const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(challenge))
+  const proof = Array.from(new Uint8Array(signature), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("")
+  const { token } = await api<{ token: string }>("/session/resume", "POST", { challenge, proof })
+  sessionStorage.setItem(sessionKey, token)
+}
+
+export function LocalPort() {
+  return (
+    <span className="local-indicator" title={location.origin}>
+      <span />
+      Port {location.port || "80"}
+    </span>
+  )
 }
 
 export function authenticatedFetch(path: string, options?: RequestInit) {
@@ -142,7 +231,7 @@ export function useData<T>(path: string, interval = 0) {
       window.clearTimeout(timer)
     }
   }, [path, interval, revision])
-  return { data, error, refresh: () => setRevision((value) => value + 1) }
+  return { data, setData, error, refresh: () => setRevision((value) => value + 1) }
 }
 
 export function navigate(path: string, replace = false) {

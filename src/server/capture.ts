@@ -27,7 +27,7 @@ import {
 } from "./content-blocking.js"
 import { isolatedChromium } from "./isolation.js"
 import { captureProxy } from "./network.js"
-import { browserRuntime, isExecutable } from "./runtime.js"
+import { browserRuntime, isExecutable, systemChromium } from "./runtime.js"
 import type { ArtifactFile, Snapshot, Store } from "./store.js"
 
 type Result = Omit<Capture, "id" | "device" | "url" | "artifacts">
@@ -451,7 +451,7 @@ export async function executeCapture(
       "proxy" | "args" | "chromiumSandbox" | "executablePath"
     > = {
       chromiumSandbox: true,
-      executablePath: isolation?.launcher,
+      executablePath: isolation?.launcher ?? systemChromium(),
     }
     const proxyServer = policy ? proxy?.url : "socksProxy" in saved ? saved.socksProxy : proxy?.url
     if (proxyServer) launchOptions.proxy = { server: proxyServer, bypass: "<-loopback>" }

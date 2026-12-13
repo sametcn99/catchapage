@@ -16,7 +16,11 @@ test("the executable serves its embedded UI and captures pages through its own w
   const version = (await Bun.file(new URL("../package.json", import.meta.url)).json()).version
   const platform = process.platform === "win32" ? "windows" : process.platform
   const name = `catchapage-${version}-${platform}-${process.arch}${platform === "windows" ? ".exe" : ""}`
-  const binary = fileURLToPath(new URL(`../dist/executables/${name}`, import.meta.url))
+  const appImage = platform === "linux" && process.env.CATCHAPAGE_TEST_APPIMAGE === "1"
+  const path = appImage
+    ? `release/catchapage-v${version}-linux-${process.arch}.AppImage`
+    : `executables/${name}`
+  const binary = fileURLToPath(new URL(`../dist/${path}`, import.meta.url))
   const portable = join(folder, "portable app")
   const executable = join(portable, basename(binary))
   const dataDir = join(folder, "data")
@@ -25,6 +29,7 @@ test("the executable serves its embedded UI and captures pages through its own w
   assert.ok(revision > 0, "Install Chromium with bun run setup before testing.")
   const env = {
     ...process.env,
+    ...(appImage ? { APPIMAGE_EXTRACT_AND_RUN: "1" } : {}),
     PLAYWRIGHT_BROWSERS_PATH: browserParts.slice(0, revision).join(sep),
     ...(process.platform === "win32" ? {} : { PATH: "/usr/bin:/bin" }),
   }
@@ -49,7 +54,9 @@ test("the executable serves its embedded UI and captures pages through its own w
       })
       assert.equal(result.exitCode, 0, result.stderr.toString())
       const launcher = await readFile(join(dataHome, "applications", "catchapage.desktop"), "utf8")
-      assert.ok(launcher.includes(`Exec="${executable}"\n`))
+      assert.ok(
+        launcher.includes(`Exec="${executable}"${appImage ? " --appimage-extract-and-run" : ""}\n`),
+      )
       assert.match(launcher, /^Terminal=false$/m)
     }
 

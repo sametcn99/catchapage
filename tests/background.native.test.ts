@@ -206,7 +206,7 @@ test("native user service proxies and filters scheduled captures with the app cl
           name: "Missed while stopped",
           timezone: "UTC",
           profileId: profile.id,
-          listId: list.id,
+          listIds: [list.id],
           enabled: true,
           rule: { type: "once", local },
         },

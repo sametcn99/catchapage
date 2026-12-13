@@ -3,6 +3,7 @@ import { test } from "bun:test"
 import {
   createUpdateChecker,
   downloadUpdatePackage,
+  linuxPackage,
   updatePackageSuffix,
 } from "../src/server/updates.js"
 
@@ -55,11 +56,11 @@ test("release checks share an in-flight request, cache results, and refresh on d
 })
 
 test("platform match requires a published installer name, official URL and SHA-256 digest", async () => {
-  assert.equal(updatePackageSuffix("win32", "arm64", false), "windows-arm64-setup.exe")
-  assert.equal(updatePackageSuffix("darwin", "x64", false), "macos-x64.pkg")
-  assert.equal(updatePackageSuffix("linux", "arm64", true), "linux-arm64.deb")
-  assert.equal(updatePackageSuffix("linux", "x64", false), "linux-x64.zip")
-  assert.equal(updatePackageSuffix("linux", "ia32", true), undefined)
+  assert.equal(updatePackageSuffix("win32", "arm64"), "windows-arm64-setup.exe")
+  assert.equal(updatePackageSuffix("darwin", "x64"), "macos-x64.pkg")
+  assert.equal(updatePackageSuffix("linux", "arm64", "deb"), "linux-arm64.deb")
+  assert.equal(updatePackageSuffix("linux", "x64", "run"), "linux-x64.run")
+  assert.equal(updatePackageSuffix("linux", "ia32", "deb"), undefined)
   const name = "catchapage-v2.0.0-macos-x64.pkg"
   const expected = {
     name,
@@ -124,4 +125,21 @@ test("GitHub failure, absence, and rate-limit responses do not prevent app start
     throw new Error("offline")
   })
   assert.equal((await offline()).status, "error")
+})
+
+test("Linux updates follow the package family and CPU", () => {
+  for (const [release, format] of [
+    ['ID=pop\nID_LIKE="ubuntu debian"', "deb"],
+    ["ID=endeavouros\nID_LIKE=arch", "pkg.tar.zst"],
+    ["ID=opensuse-tumbleweed", "rpm"],
+    ['ID_LIKE="rhel fedora"', "rpm"],
+    ["ID=alpine", "run"],
+    ["NAME=Arch", "run"],
+  ] as const) {
+    assert.equal(
+      updatePackageSuffix("linux", "arm64", linuxPackage(release)),
+      `linux-arm64.${format}`,
+    )
+  }
+  assert.equal(updatePackageSuffix("linux", "x64", "AppImage"), "linux-x64.AppImage")
 })

@@ -98,21 +98,27 @@ jobs:
             choco install nsis --yes --no-progress
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+      - uses: actions/setup-go@v6
+        if: runner.os == 'Linux'
+        with:
+          go-version: "1.27.x"
+          cache: false
+      - name: Prepare Linux package tools and musl runtime
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm libarchive-tools squashfs-tools
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          bun scripts/build-executable.ts --target "bun-$CATCHAPAGE_TARGET-musl"
       - name: Package the executable
         shell: bash
         run: python scripts/package-executable.py "$CATCHAPAGE_TARGET" --installer
-      - name: Verify the Debian installer payload
+      - name: Verify Linux packages and user installation
         if: runner.os == 'Linux'
-        shell: bash
         run: |
-          package=(dist/release/*.deb)
-          test "${#package[@]}" = 1
-          test "$(dpkg-deb --field "${package[0]}" Architecture)" = "$(dpkg --print-architecture)"
-          stage=$(mktemp -d)
-          trap 'rm -rf "$stage"' EXIT
-          dpkg-deb --extract "${package[0]}" "$stage"
-          test -f "$stage/usr/share/applications/catchapage.desktop"
-          test "$("$stage/usr/bin/catchapage" --version)" = "Catchapage $(dpkg-deb --field "${package[0]}" Version)"
+          bash scripts/verify-linux.sh
+          CATCHAPAGE_TEST_APPIMAGE=1 bun test ./tests/executable.test.ts
       - name: Verify the macOS installer
         if: runner.os == 'macOS'
         shell: bash

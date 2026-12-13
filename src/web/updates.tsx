@@ -4,11 +4,13 @@ import type { UpdateInfo } from "../model.js"
 import { api, ErrorBox, useAction } from "./ui.js"
 
 export function UpdatesCard({
+  onExit,
   update,
   busy,
   refresh,
   error,
 }: {
+  onExit: () => void
   update?: UpdateInfo | null
   busy: boolean
   refresh: () => void
@@ -50,9 +52,24 @@ export function UpdatesCard({
             {closed
               ? "Catchapage has closed. You can close this tab."
               : "The package was verified and sent to your browser. Wait for the download, then exit Catchapage."}{" "}
-            {packageIsZip
-              ? "Extract the new executable over the existing one."
-              : "Open the downloaded package to install the update."}
+            {packageIsZip ? (
+              "Extract the new executable over the existing one."
+            ) : packageName.endsWith(".AppImage") ? (
+              <>
+                Replace the old AppImage at the same path and run{" "}
+                <code>chmod +x ./{packageName}</code> before launching it.
+              </>
+            ) : packageName.endsWith(".run") ? (
+              <>
+                In the download folder, run <code>sh ./{packageName}</code>.
+              </>
+            ) : packageName.endsWith(".pkg.tar.zst") ? (
+              <>
+                In the download folder, run <code>sudo pacman -U ./{packageName}</code>.
+              </>
+            ) : (
+              "Open the downloaded package to install the update."
+            )}
           </p>
         )}
         <ErrorBox>{download.error || quit.error}</ErrorBox>
@@ -94,6 +111,7 @@ export function UpdatesCard({
                 onClick={() =>
                   void quit.run(async () => {
                     await api("/updates/quit", "POST")
+                    onExit()
                     setClosed(true)
                   })
                 }

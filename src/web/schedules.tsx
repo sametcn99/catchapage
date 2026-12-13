@@ -15,6 +15,7 @@ import {
 import type { Background, Rule, Schedule, ScheduleItem } from "../model.js"
 import {
   type Catalog,
+  ListPicker,
   Empty,
   ErrorBox,
   Link,
@@ -135,6 +136,8 @@ export function Schedules() {
               <dl>
                 <dt>Next run</dt>
                 <dd>{dateTime(schedule.nextAt)}</dd>
+                <dt>URL lists</dt>
+                <dd>{schedule.listIds.length} selected</dd>
                 <dt>Time zone</dt>
                 <dd>{schedule.timezone}</dd>
               </dl>
@@ -210,7 +213,7 @@ export function Schedules() {
               href="/schedules/new"
               action="Create schedule"
             >
-              Choose a profile and URL list to schedule a capture.
+              Choose a profile and one or more URL lists to schedule a capture.
             </Empty>
           </section>
         )
@@ -233,7 +236,7 @@ function ScheduleForm({ initial, catalog }: { initial?: ScheduleItem; catalog: C
       initial ?? {
         name: "",
         profileId: catalog.profiles[0]?.id ?? "",
-        listId: catalog.lists[0]?.id ?? "",
+        listIds: catalog.lists.slice(0, 1).map((list) => list.id),
         enabled: true,
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         rule: initialRule("daily"),
@@ -264,7 +267,7 @@ function ScheduleForm({ initial, catalog }: { initial?: ScheduleItem; catalog: C
       }}
     >
       <label>
-        Schedule name
+        <span>Schedule name</span>
         <input
           required
           maxLength={100}
@@ -272,46 +275,33 @@ function ScheduleForm({ initial, catalog }: { initial?: ScheduleItem; catalog: C
           onChange={(event) => update("name", event.target.value)}
         />
       </label>
+      <label>
+        <span>Capture profile</span>
+        <select
+          required
+          value={form.profileId}
+          onChange={(event) => update("profileId", event.target.value)}
+        >
+          <option value="" disabled>
+            Select a profile
+          </option>
+          {catalog.profiles.map((item) => (
+            <option key={item.id} value={item.id}>
+              {item.name}
+            </option>
+          ))}
+        </select>
+      </label>
+      <ListPicker
+        lists={catalog.lists}
+        selected={form.listIds}
+        onChange={(ids) => update("listIds", ids)}
+      />
       <div className="field-grid">
         <label>
-          Capture profile
+          <span>Frequency</span>
           <select
             required
-            value={form.profileId}
-            onChange={(event) => update("profileId", event.target.value)}
-          >
-            <option value="" disabled>
-              Select a profile
-            </option>
-            {catalog.profiles.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          URL list
-          <select
-            required
-            value={form.listId}
-            onChange={(event) => update("listId", event.target.value)}
-          >
-            <option value="" disabled>
-              Select a list
-            </option>
-            {catalog.lists.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.name}
-              </option>
-            ))}
-          </select>
-        </label>
-      </div>
-      <div className="field-grid">
-        <label>
-          Frequency
-          <select
             value={rule.type}
             onChange={(event) => update("rule", initialRule(event.target.value as Rule["type"]))}
           >
@@ -323,7 +313,7 @@ function ScheduleForm({ initial, catalog }: { initial?: ScheduleItem; catalog: C
           </select>
         </label>
         <label>
-          Time zone
+          <span>Time zone</span>
           <input
             required
             list="timezones"
@@ -338,7 +328,7 @@ function ScheduleForm({ initial, catalog }: { initial?: ScheduleItem; catalog: C
         </label>
         {(rule.type === "daily" || rule.type === "weekly") && (
           <label>
-            Time
+            <span>Time</span>
             <input
               type="time"
               required
@@ -349,8 +339,9 @@ function ScheduleForm({ initial, catalog }: { initial?: ScheduleItem; catalog: C
         )}
         {rule.type === "weekly" && (
           <label>
-            Day of the week
+            <span>Day of the week</span>
             <select
+              required
               value={rule.weekday}
               onChange={(event) => update("rule", { ...rule, weekday: Number(event.target.value) })}
             >
@@ -364,7 +355,7 @@ function ScheduleForm({ initial, catalog }: { initial?: ScheduleItem; catalog: C
         )}
         {rule.type === "once" && (
           <label>
-            Local date and time
+            <span>Local date and time</span>
             <input
               type="datetime-local"
               step={1}
@@ -377,7 +368,7 @@ function ScheduleForm({ initial, catalog }: { initial?: ScheduleItem; catalog: C
         {rule.type === "interval" && (
           <>
             <label>
-              Interval
+              <span>Interval</span>
               <input
                 type="number"
                 min={1}
@@ -388,8 +379,9 @@ function ScheduleForm({ initial, catalog }: { initial?: ScheduleItem; catalog: C
               />
             </label>
             <label>
-              Unit
+              <span>Unit</span>
               <select
+                required
                 value={rule.unit}
                 onChange={(event) =>
                   update("rule", { ...rule, unit: event.target.value as typeof rule.unit })
@@ -429,7 +421,7 @@ function ScheduleForm({ initial, catalog }: { initial?: ScheduleItem; catalog: C
         <button
           className="button primary"
           type="submit"
-          disabled={action.busy || !form.profileId || !form.listId}
+          disabled={action.busy || !form.profileId || !form.listIds.length}
         >
           <Save size={16} /> Save schedule
         </button>

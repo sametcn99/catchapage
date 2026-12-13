@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process"
-import { randomBytes, timingSafeEqual } from "node:crypto"
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import { once } from "node:events"
 import { createReadStream } from "node:fs"
 import { mkdir, realpath, stat } from "node:fs/promises"
@@ -12,17 +12,20 @@ import { ZipFile } from "yazl"
 import { z } from "zod"
 import {
   devices,
+  captureSelection,
+  withListIds,
   listSchema,
   privacySettingsSchema,
   profileSchema,
   scheduleSchema,
   statuses,
 } from "../model.js"
+import { manageTray, openBrowser } from "./tray.js"
 import { prepareContentBlocking } from "./content-blocking.js"
-import { localInstant } from "./schedule.js"
 import { trustedTargets, validateNetwork } from "./network.js"
 import { pidIsDead, registrationError, WorkerService } from "./platform.js"
 import { applicationCommand, browserRuntime, type ExecutableAssets } from "./runtime.js"
+import { localInstant } from "./schedule.js"
 import { HttpError, LEASE_MS, Store } from "./store.js"
 import { createUpdateChecker, downloadUpdatePackage } from "./updates.js"
 
@@ -53,7 +56,6 @@ const profilePayload = profileSchema.superRefine((profile, context) => {
 })
 
 const id = z.string().uuid()
-const newRun = z.object({ profileId: id, listId: id })
 const date = z.coerce.number().int().min(0).max(8640000000000000).optional()
 const filters = z.object({
   q: z.string().trim().max(500).optional(),
@@ -113,7 +115,7 @@ function parse<T>(schema: z.ZodType<T>, value: unknown): T {
 }
 
 function parseSchedule(value: unknown) {
-  const schedule = parse(scheduleSchema, value)
+  const schedule = parse(scheduleSchema, withListIds(value))
   const rule = schedule.rule
   if ((rule.type === "once" || rule.type === "interval") && rule.local) {
     const instant = localInstant(rule.local, schedule.timezone)
@@ -153,6 +155,7 @@ const staticTypes: Record<string, string> = {
   ".js": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".svg": "image/svg+xml",
+  ".ttf": "font/ttf",
   ".woff2": "font/woff2",
   ".png": "image/png",
   ".ico": "image/x-icon",
@@ -167,6 +170,16 @@ export type WebOptions = {
   executable?: ExecutableAssets
   updateRequest?: (url: string, options: RequestInit) => Promise<Response>
   port: number
+  instance?: string
+}
+
+function isLocalAlias(request: IncomingMessage, origin: string) {
+  return (
+    request.method === "GET" &&
+    request.headers.host === new URL(origin).host.replace("127.0.0.1", "localhost") &&
+    request.url?.startsWith("/") &&
+    !request.url.startsWith("/api/")
+  )
 }
 
 export async function serve(options: WebOptions) {
@@ -183,8 +196,11 @@ export async function serve(options: WebOptions) {
   const checkUpdates = createUpdateChecker(options.updateRequest)
   let launchSecret = randomBytes(32).toString("hex")
   const launchExpires = Date.now() + 5 * 60000
-  const session = randomBytes(32).toString("hex")
+  let traySecret = ""
+  let trayExpires = 0
+  let session = randomBytes(32).toString("hex")
   let sessionExpires = 0
+  const challenges = new Map<string, number>()
   const downloads = new Map<string, { pathname: string; search: string; expires: number }>()
   let updateDownload:
     | {
@@ -232,9 +248,14 @@ export async function serve(options: WebOptions) {
     response.setHeader("Cache-Control", "no-store")
     response.setHeader(
       "Content-Security-Policy",
-      "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'",
+      "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'",
     )
     try {
+      if (origin && isLocalAlias(request, origin)) {
+        response.writeHead(307, { Location: origin + (request.url ?? "/") })
+        response.end()
+        return
+      }
       if (!origin || request.headers.host !== new URL(origin).host)
         throw new HttpError(403, "Invalid local server address.")
       const url = new URL(request.url ?? "/", origin)
@@ -271,12 +292,46 @@ export async function serve(options: WebOptions) {
       if (method !== "GET" && request.headers.origin !== origin)
         throw new HttpError(403, "Request origin was rejected.")
       const [, resource, key, action, fileKey] = parts
-      if (resource === "session" && method === "POST") {
+      if (url.pathname === "/api/instance" && method === "GET" && options.instance) {
+        json(response, { instance: options.instance })
+        return
+      }
+      if (resource === "session" && method === "POST" && key === "challenge") {
+        const now = Date.now()
+        if (now >= sessionExpires)
+          throw new HttpError(401, "Open Catchapage from the launcher to connect.")
+        for (const [key, expires] of challenges) if (expires <= now) challenges.delete(key)
+        if (challenges.size >= 64) throw new HttpError(429, "Too many pending sign-ins.")
+        const challenge = randomBytes(32).toString("hex")
+        challenges.set(challenge, now + 30000)
+        json(response, { challenge })
+        return
+      }
+      if (resource === "session" && method === "POST" && key === "resume") {
+        const { challenge, proof } = parse(
+          z.object({ challenge: z.string().length(64), proof: z.string().length(64) }),
+          await body(request),
+        )
+        const expires = challenges.get(challenge) ?? 0
+        challenges.delete(challenge)
+        const expected = createHmac("sha256", session).update(challenge).digest("hex")
+        if (Date.now() >= Math.min(expires, sessionExpires) || !safeEqual(proof, expected))
+          throw new HttpError(401, "Open Catchapage from the launcher to connect.")
+        json(response, { token: session })
+        return
+      }
+      if (resource === "session" && !key && method === "POST") {
         const { token } = parse(z.object({ token: z.string() }), await body(request))
-        if (!launchSecret || Date.now() >= launchExpires || !safeEqual(token, launchSecret))
+        const now = Date.now()
+        if (traySecret && now < trayExpires && safeEqual(token, traySecret)) traySecret = ""
+        else if (launchSecret && now < launchExpires && safeEqual(token, launchSecret))
+          launchSecret = ""
+        else if (!options.instance || !store.consumeLaunch(options.instance, token))
           throw new HttpError(401, "The launch link has expired or has already been used.")
-        launchSecret = ""
-        sessionExpires = Date.now() + store.settings().sessionMinutes * 60000
+        if (now >= sessionExpires) {
+          session = randomBytes(32).toString("hex")
+          sessionExpires = now + store.settings().sessionMinutes * 60000
+        }
         json(response, { token: session })
         return
       }
@@ -311,7 +366,7 @@ export async function serve(options: WebOptions) {
         Date.now() >= sessionExpires ||
         !safeEqual(request.headers.authorization ?? "", `Bearer ${session}`)
       ) {
-        throw new HttpError(401, "Restart Catchapage and open its new launch link.")
+        throw new HttpError(401, "Open Catchapage from the launcher or tray to reconnect.")
       }
       if (quittingForUpdate && method !== "GET")
         throw new HttpError(409, "Catchapage is exiting for an update.")
@@ -383,6 +438,21 @@ export async function serve(options: WebOptions) {
           )
         }
         json(response, store.setOutputRoot(path))
+        return
+      }
+      if (
+        resource === "settings" &&
+        key === "tray" &&
+        !action &&
+        (method === "GET" || method === "PUT")
+      ) {
+        if (method === "PUT") {
+          const { enabled } = parse(z.object({ enabled: z.boolean() }), await body(request))
+          if (Boolean(store.trayState().enabled) !== enabled) store.setTray(enabled)
+          tray.sync()
+        }
+        const { enabled, status } = store.trayState()
+        json(response, { enabled: Boolean(enabled), status })
         return
       }
       if (resource === "settings" && key === "privacy" && method === "PUT") {
@@ -484,7 +554,7 @@ export async function serve(options: WebOptions) {
           })
           if (response.destroyed || Date.now() >= sessionExpires) {
             await file.remove()
-            throw new HttpError(401, "Restart Catchapage and open its new launch link.")
+            throw new HttpError(401, "Open Catchapage from the launcher or tray to reconnect.")
           }
           const ticket = randomBytes(32).toString("hex")
           const expiresAt = Math.min(Date.now() + 60000, sessionExpires)
@@ -525,8 +595,8 @@ export async function serve(options: WebOptions) {
       }
       if (resource === "runs") {
         if (!key && method === "POST") {
-          const { profileId, listId } = parse(newRun, await body(request))
-          const runId = store.enqueue(profileId, listId)
+          const { profileId, listIds } = parse(captureSelection, withListIds(await body(request)))
+          const runId = store.enqueue(profileId, listIds)
           wakeWorker()
           json(response, { id: runId }, 202)
           return
@@ -537,7 +607,7 @@ export async function serve(options: WebOptions) {
           return
         }
         if (key && !action && method === "GET") {
-          json(response, store.runDetail(parse(id, key)))
+          json(response, store.runDetail(parse(id, key), true))
           return
         }
         if (key && !action && method === "DELETE") {
@@ -603,14 +673,31 @@ export async function serve(options: WebOptions) {
   })
 
   try {
-    server.listen(options.port, "127.0.0.1")
-    await once(server, "listening")
+    try {
+      server.listen(options.port, "127.0.0.1")
+      await once(server, "listening")
+    } catch (error) {
+      if (
+        !options.port ||
+        !["EADDRINUSE", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")
+      )
+        throw error
+      server.listen(0, "127.0.0.1")
+      await once(server, "listening")
+    }
   } catch (error) {
     store.close()
     throw error
   }
-  origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  origin = new URL(`http://127.0.0.1:${(server.address() as AddressInfo).port}`).origin
+  const tray = manageTray(store, options.entry, () => {
+    traySecret = randomBytes(32).toString("hex")
+    trayExpires = Date.now() + 60000
+    openBrowser(`${origin}/#access=${traySecret}`)
+  })
   server.once("close", () => {
+    tray.close()
+    if (options.instance) store.releaseWeb(options.instance)
     store.close()
     if (updateDownload) {
       clearTimeout(updateDownload.expiry)

@@ -1,4 +1,3 @@
-import { useEffect, useState } from "react"
 import {
   ArrowDown,
   ArrowDownToLine,
@@ -11,6 +10,7 @@ import {
   CircleStop,
   Clock3,
   Code2,
+  ExternalLink,
   FileArchive,
   FileText,
   Image,
@@ -20,36 +20,39 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react"
+import { lazy, Suspense, useEffect, useState } from "react"
 import {
   type Artifact,
   type Capture,
-  type Run,
-  type RunDetail,
   deviceLabels,
   devices,
-  statusLabels,
+  type Run,
+  type RunDetail,
   statuses,
+  statusLabels,
 } from "../model.js"
+import { ShareScreenshot } from "./share.js"
 import {
-  BrowserSetup,
-  type Catalog,
-  DownloadLink,
-  Empty,
-  ErrorBox,
-  Link,
-  PageTitle,
-  StatusBadge,
   api,
   authenticatedFetch,
+  BrowserSetup,
   byteSize,
+  type Catalog,
+  ListPicker,
+  LocalPort,
+  DownloadLink,
   dateTime,
   deviceIcons,
   duration,
+  Empty,
+  ErrorBox,
+  Link,
   navigate,
+  PageTitle,
+  StatusBadge,
   useAction,
   useData,
 } from "./ui.js"
-import { ShareScreenshot } from "./share.js"
 
 type RunPage = { rows: Run[]; total: number; page: number; size: number }
 
@@ -292,12 +295,12 @@ export function StartCapture() {
   const { data, error, refresh } = useData<Catalog>("/catalog")
   const action = useAction()
   const [profile, setProfile] = useState("")
-  const [list, setList] = useState("")
+  const [selection, setSelection] = useState<string[]>()
   const profileId = profile || data?.profiles[0]?.id
-  const listId = list || data?.lists[0]?.id
+  const listIds = selection ?? (data?.lists[0] ? [data.lists[0].id] : [])
   return (
     <>
-      <PageTitle title="New capture">Choose a saved profile and URL list.</PageTitle>
+      <PageTitle title="New capture">Choose a saved profile and one or more URL lists.</PageTitle>
       <ErrorBox>{error || action.error}</ErrorBox>
       {data?.browserReady === false && <BrowserSetup ready={false} onReady={refresh} />}
       <form
@@ -306,14 +309,18 @@ export function StartCapture() {
           event.preventDefault()
           if (data?.browserReady === false) return
           void action.run(async () => {
-            const run = await api<{ id: string }>("/runs", "POST", { profileId, listId })
+            const run = await api<{ id: string }>("/runs", "POST", { profileId, listIds })
             navigate(`/runs/${run.id}`)
           })
         }}
       >
         <label>
-          Capture profile
-          <select value={profileId ?? ""} onChange={(event) => setProfile(event.target.value)}>
+          <span>Capture profile</span>
+          <select
+            required
+            value={profileId ?? ""}
+            onChange={(event) => setProfile(event.target.value)}
+          >
             {!data?.profiles.length && <option value="">Create profile</option>}
             {data?.profiles.map((entry) => (
               <option key={entry.id} value={entry.id}>
@@ -327,18 +334,9 @@ export function StartCapture() {
             Create capture profile <ArrowRight size={15} />
           </Link>
         )}
-        <label>
-          URL list
-          <select value={listId ?? ""} onChange={(event) => setList(event.target.value)}>
-            {!data?.lists.length && <option value="">Create URL list</option>}
-            {data?.lists.map((entry) => (
-              <option key={entry.id} value={entry.id}>
-                {entry.name} ({entry.entries.length} URL)
-              </option>
-            ))}
-          </select>
-        </label>
-        {!listId && (
+        {data?.lists.length ? (
+          <ListPicker lists={data.lists} selected={listIds} onChange={setSelection} />
+        ) : (
           <Link className="text-link" href="/lists/new">
             Create URL list <ArrowRight size={15} />
           </Link>
@@ -347,7 +345,7 @@ export function StartCapture() {
           <button
             type="submit"
             className="button primary"
-            disabled={action.busy || !profileId || !listId || data?.browserReady === false}
+            disabled={action.busy || !profileId || !listIds.length || data?.browserReady === false}
           >
             <Camera size={17} /> Start capture
           </button>
@@ -357,8 +355,53 @@ export function StartCapture() {
   )
 }
 
-function FilePreview({ id, artifact }: { id: string; artifact: Artifact }) {
+const HtmlSource = lazy(() => import("./source.js"))
+
+// Captures are untrusted. Apply the policy before any saved markup is parsed.
+const previewHeader = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'">`
+
+function fitPreview(frame: HTMLIFrameElement | null) {
+  if (!frame) return
+  const container = frame.parentElement
+  const width = Number(frame.width)
+  if (!container || !width) return
+  const observer = new ResizeObserver(([entry]) => {
+    frame.style.zoom = String(Math.min(1, entry.contentRect.width / width))
+  })
+  observer.observe(container)
+  return () => observer.disconnect()
+}
+
+export function PreviewPage({ id, fileId }: { id: string; fileId: string }) {
+  const { data, error } = useData<RunDetail>(`/runs/${id}`)
+  const capture = data?.captures.find((entry) =>
+    entry.artifacts.some((file) => file.id === fileId && file.kind === "html"),
+  )
+  const artifact = capture?.artifacts.find((file) => file.id === fileId)
+  if (!artifact)
+    return <p className="preview-note">{error || (data ? "HTML file not found." : "Loading…")}</p>
+  return (
+    <main className="standalone-preview">
+      <LocalPort />
+      <FilePreview id={id} artifact={artifact} capture={capture} standalone />
+    </main>
+  )
+}
+
+function FilePreview({
+  id,
+  artifact,
+  capture,
+  standalone = false,
+}: {
+  id: string
+  artifact: Artifact
+  capture?: Capture
+  standalone?: boolean
+}) {
   const [content, setContent] = useState("")
+  const [source, setSource] = useState(false)
+  const viewport = capture?.profile?.viewport as { width: number; height: number } | undefined
   const [filter, setFilter] = useState("")
   const [error, setError] = useState("")
   const [zoom, setZoom] = useState(false)
@@ -424,6 +467,36 @@ function FilePreview({ id, artifact }: { id: string; artifact: Artifact }) {
               Prepare for sharing
             </button>
           )}
+          {artifact.kind === "html" && (
+            <>
+              <button
+                type="button"
+                className={`button secondary small ${!source ? "selected" : ""}`}
+                aria-pressed={!source}
+                onClick={() => setSource(false)}
+              >
+                Preview
+              </button>
+              <button
+                type="button"
+                className={`button secondary small ${source ? "selected" : ""}`}
+                aria-pressed={source}
+                onClick={() => setSource(true)}
+              >
+                Source
+              </button>
+              {!standalone && (
+                <button
+                  className="button secondary small"
+                  type="button"
+                  onClick={() => window.open(`/preview/${id}/${artifact.id}`, "_blank")}
+                >
+                  <ExternalLink size={15} />
+                  Open in new tab
+                </button>
+              )}
+            </>
+          )}
           <DownloadLink className="button secondary small" path={url}>
             <ArrowDownToLine size={16} /> Download
           </DownloadLink>
@@ -437,6 +510,32 @@ function FilePreview({ id, artifact }: { id: string; artifact: Artifact }) {
           <div className={`image-preview ${zoom ? "zoom" : ""}`}>
             {image && <img alt="Full-page screenshot" src={image} />}
           </div>
+        )
+      ) : artifact.kind === "html" ? (
+        !content ? (
+          !error && <p className="preview-note">Loading HTML…</p>
+        ) : source ? (
+          <Suspense fallback={<pre>{content}</pre>}>
+            <HtmlSource content={content} />
+          </Suspense>
+        ) : (
+          <>
+            <p className="preview-note">
+              {viewport && `${viewport.width} × ${viewport.height} · `}Static preview. Scripts and
+              external resources are blocked.
+            </p>
+            <div className="html-preview">
+              <iframe
+                ref={fitPreview}
+                title="Captured HTML"
+                sandbox=""
+                referrerPolicy="no-referrer"
+                width={viewport?.width ?? "100%"}
+                height={viewport?.height ?? 690}
+                srcDoc={previewHeader + content}
+              />
+            </div>
+          </>
         )
       ) : artifact.kind === "mhtml" ? (
         <div className="archive-preview">
@@ -473,28 +572,32 @@ export function RunView({ id }: { id: string }) {
   const action = useAction()
   const [selected, setSelected] = useState("")
   const [fileId, setFile] = useState("")
+  const [runFileId, setRunFile] = useState("")
+  const runFile = data?.artifacts.find((entry) => entry.id === runFileId)
   const capture =
     data?.captures.find((entry) => entry.id === selected) ??
     data?.captures.find((entry) => entry.artifacts.length) ??
     data?.captures[0]
   const verifiedExit = capture?.profile?.verifiedExit as { ip?: string; at?: string } | undefined
   const file =
-    [...(capture?.artifacts ?? []), ...(data?.artifacts ?? [])].find(
-      (entry) => entry.id === fileId,
-    ) ??
+    capture?.artifacts.find((entry) => entry.id === fileId) ??
     capture?.artifacts.find((entry) => entry.kind === "png") ??
     capture?.artifacts[0]
   const active = data?.status === "running" || data?.status === "queued"
-  const fileTabs = (artifacts: Artifact[]) =>
+  const fileTabs = (
+    artifacts: Artifact[],
+    selectedFile: Artifact | undefined,
+    selectFile: (key: string) => void,
+  ) =>
     artifacts.map((artifact) => {
       const Icon = fileIcon[artifact.kind]
       return (
         <button
           key={artifact.id}
-          className={`button small secondary ${file?.id === artifact.id ? "selected" : ""}`}
+          className={`button small secondary ${selectedFile?.id === artifact.id ? "selected" : ""}`}
           type="button"
-          aria-pressed={file?.id === artifact.id}
-          onClick={() => setFile(artifact.id)}
+          aria-pressed={selectedFile?.id === artifact.id}
+          onClick={() => selectFile(artifact.id)}
         >
           <Icon size={15} />
           {fileLabel[artifact.kind]}
@@ -544,7 +647,6 @@ export function RunView({ id }: { id: string }) {
             <span>
               <Clock3 size={16} /> {duration(data.durationMs)}
             </span>
-            <div className="file-tabs">{fileTabs(data.artifacts)}</div>
             {!active && (
               <button
                 type="button"
@@ -565,6 +667,29 @@ export function RunView({ id }: { id: string }) {
               <progress aria-label="Capture progress" value={data.completed} max={data.total} />
             )}
           </div>
+          {data.artifacts.length > 0 && (
+            <section className="card run-files" aria-label="Run files">
+              <div className="detail-header">
+                <div>
+                  <h2>Run files</h2>
+                  <p>Includes all URLs and devices in this run.</p>
+                </div>
+                <div className="file-tabs">
+                  {fileTabs(data.artifacts, runFile, setRunFile)}
+                  {runFile && (
+                    <button
+                      type="button"
+                      className="button secondary small"
+                      onClick={() => setRunFile("")}
+                    >
+                      Collapse
+                    </button>
+                  )}
+                </div>
+              </div>
+              {runFile && <FilePreview key={runFile.id} id={id} artifact={runFile} />}
+            </section>
+          )}
           <div className="run-layout">
             <section className="card variants">
               <h2>Device results</h2>
@@ -597,6 +722,11 @@ export function RunView({ id }: { id: string }) {
                   <div>
                     <h2>{deviceLabels[capture.device]}</h2>
                     <p>{capture.finalUrl || capture.url}</p>
+                    {capture.directory && (
+                      <p className="capture-folder">
+                        Saved in <code>{capture.directory}</code>
+                      </p>
+                    )}
                     {verifiedExit?.ip && verifiedExit.at && (
                       <small>
                         Verified proxy exit {verifiedExit.ip} ·{" "}
@@ -604,12 +734,12 @@ export function RunView({ id }: { id: string }) {
                       </small>
                     )}
                   </div>
-                  <div className="file-tabs">{fileTabs(capture.artifacts)}</div>
+                  <div className="file-tabs">{fileTabs(capture.artifacts, file, setFile)}</div>
                 </div>
               )}
               {capture?.error && <ErrorBox>{capture.error}</ErrorBox>}
               {file ? (
-                <FilePreview key={file.id} id={id} artifact={file} />
+                <FilePreview key={file.id} id={id} artifact={file} capture={capture} />
               ) : (
                 <Empty
                   icon={<Image />}

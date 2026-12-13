@@ -58,12 +58,12 @@ jobs:
             test -s "$archive"
             python3 -m zipfile -t "$archive"
             case "$target" in
-              linux-*) installer="$base.deb" ;;
-              macos-*) installer="$base.pkg" ;;
-              windows-*) installer="$base-setup.exe" ;;
+              linux-*) installers=("$base.deb" "$base.rpm" "$base.pkg.tar.zst" "$base.AppImage" "$base.run") ;;
+              macos-*) installers=("$base.pkg") ;;
+              windows-*) installers=("$base-setup.exe") ;;
             esac
-            test -s "$installer"
-            assets+=("$archive" "$installer")
+            for installer in "${installers[@]}"; do test -s "$installer"; done
+            assets+=("$archive" "${installers[@]}")
           done
           sha256sum "${assets[@]}" > SHA256SUMS
           sha256sum --check SHA256SUMS
@@ -73,9 +73,14 @@ jobs:
 
           - **Windows:** Run the x64 or ARM64 Setup executable, then open Catchapage from Start.
           - **macOS:** Open the Intel or Apple silicon package, then open Catchapage from Applications.
-          - **Debian and Ubuntu:** Open the x64 or ARM64 Debian package with your package installer, then launch Catchapage from your application menu.
+          - **Linux** — Choose x64 for x86_64 or ARM64 for aarch64. From the download directory, use one of the following options.
+            - Debian, Ubuntu and Mint — `sudo apt install ./catchapage-*.deb`
+            - Fedora and RHEL — `sudo dnf install ./catchapage-*.rpm`. On openSUSE use `sudo zypper install ./catchapage-*.rpm`.
+            - Arch, Manjaro and EndeavourOS — `sudo pacman -U ./catchapage-*.pkg.tar.zst`
+            - Other distributions or user-only installs — `sh ./catchapage-*.run` installs the app and menu shortcut without sudo. On musl systems install libstdc++ first and use your distribution's Chromium.
+            - Portable AppImage on glibc — make the file executable and open it. Without FUSE, run `./catchapage-*.AppImage --appimage-extract-and-run`.
 
-          Portable ZIPs and SHA-256 checksums are included. The Windows installer is unsigned and the macOS installer ships without Apple notarization. On first use, install Chromium from Settings.
+          Portable ZIPs and SHA-256 checksums are included. The Windows installer is unsigned and the macOS installer ships without Apple notarization. On first use, install Chromium from Settings unless using musl.
 
           Open **Settings → Software updates** to download a verified package when a newer version is available. Exit Catchapage and open the downloaded installer to apply it.
           EOF

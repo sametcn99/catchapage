@@ -1,24 +1,26 @@
+import { Database, type SQLQueryBindings } from "bun:sqlite"
 import { createHash, randomUUID } from "node:crypto"
 import { mkdirSync } from "node:fs"
 import { join } from "node:path"
-import { Database, type SQLQueryBindings } from "bun:sqlite"
 import {
   type Artifact,
   type Capture,
+  defaultPrivacy,
+  defaultStorage,
+  displayUrl,
   type Entity,
-  type Profile,
   type PrivacySettings,
+  type Profile,
   type Run,
   type RunDetail,
+  mergeLists,
+  withListIds,
   type Schedule,
   type ScheduleEvent,
   type ScheduleItem,
   type Settings,
   type Status,
   type UrlList,
-  displayUrl,
-  defaultPrivacy,
-  defaultStorage,
 } from "../model.js"
 import { nextOccurrence, scheduleAnchor } from "./schedule.js"
 
@@ -50,6 +52,17 @@ type CaptureUpdate = Pick<
 >
 
 const schema = `
+CREATE TABLE IF NOT EXISTS web_instance (
+  id INTEGER PRIMARY KEY CHECK(id=1), instance TEXT NOT NULL, pid INTEGER NOT NULL, port INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS web_launches (
+  digest TEXT PRIMARY KEY, instance TEXT NOT NULL, expires INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tray (
+  id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL, owner TEXT,
+  heartbeat INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'off'
+);
+INSERT OR IGNORE INTO tray(id,enabled) VALUES (1,0);
 CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), outputRoot TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS privacy_settings (id INTEGER PRIMARY KEY CHECK(id=1), spec TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS artifact_deletions (path TEXT PRIMARY KEY NOT NULL, bytes INTEGER NOT NULL);
@@ -90,6 +103,7 @@ CREATE TABLE IF NOT EXISTS worker_lease (
 `
 
 const parse = <T>(value: string) => JSON.parse(value) as T
+const readSchedule = (spec: string) => withListIds(JSON.parse(spec)) as Schedule
 const present = (state: CaptureRow, artifacts: Artifact[]): Capture => {
   const { profile, relative: _relative, entryIndex: _entryIndex, ...capture } = state
   return { ...capture, profile: profile ? parse(profile) : null, artifacts }
@@ -150,6 +164,80 @@ export class Store {
 
   private all<T>(query: string, ...values: SQLQueryBindings[]): T[] {
     return this.db.prepare(query).all(...values) as T[]
+  }
+
+  webInstance() {
+    return this.get<{ instance: string; pid: number; port: number }>(
+      "SELECT instance,pid,port FROM web_instance WHERE id=1",
+    )
+  }
+
+  registerWeb(instance: string, port: number) {
+    return (
+      this.db
+        .prepare("INSERT OR IGNORE INTO web_instance VALUES (1,?,?,?)")
+        .run(instance, process.pid, port).changes > 0
+    )
+  }
+
+  releaseWeb(instance: string) {
+    this.transaction(() => {
+      this.db.prepare("DELETE FROM web_instance WHERE instance=?").run(instance)
+      this.db.prepare("DELETE FROM web_launches WHERE instance=?").run(instance)
+    })
+  }
+
+  issueLaunch(instance: string, token: string) {
+    const now = Date.now()
+    this.db.prepare("DELETE FROM web_launches WHERE expires<=?").run(now)
+    return (
+      this.db
+        .prepare(`INSERT INTO web_launches(digest,instance,expires)
+      SELECT ?,instance,? FROM web_instance WHERE instance=?`)
+        .run(createHash("sha256").update(token).digest("hex"), now + 300000, instance).changes > 0
+    )
+  }
+
+  consumeLaunch(instance: string, token: string) {
+    return (
+      this.db
+        .prepare("DELETE FROM web_launches WHERE digest=? AND instance=? AND expires>?")
+        .run(createHash("sha256").update(token).digest("hex"), instance, Date.now()).changes > 0
+    )
+  }
+
+  trayState() {
+    const row = this.get<{
+      enabled: number
+      owner: string | null
+      heartbeat: number
+      status: string
+    }>("SELECT enabled,owner,heartbeat,status FROM tray WHERE id=1")
+    if (!row) throw new Error("The tray settings row is missing.")
+    return row
+  }
+
+  setTray(enabled: boolean) {
+    this.db
+      .prepare("UPDATE tray SET enabled=?,status=? WHERE id=1")
+      .run(Number(enabled), enabled ? "starting" : "off")
+  }
+
+  claimTray(owner: string, now: number) {
+    return (
+      this.db
+        .prepare(`UPDATE tray SET owner=?,heartbeat=?,status=CASE WHEN owner=? THEN status ELSE 'starting' END
+      WHERE enabled=1 AND (owner IS NULL OR owner=? OR heartbeat<? OR (owner LIKE 'worker-%' AND ? LIKE 'web-%'))`)
+        .run(owner, now, owner, owner, now - 10000, owner).changes > 0
+    )
+  }
+
+  reportTray(owner: string, status: string) {
+    this.db.prepare("UPDATE tray SET status=? WHERE enabled=1 AND owner=?").run(status, owner)
+  }
+
+  releaseTray(owner: string) {
+    this.db.prepare("UPDATE tray SET owner=NULL,heartbeat=0 WHERE owner=?").run(owner)
   }
 
   settings(): Settings {
@@ -283,16 +371,21 @@ export class Store {
 
   delete(table: "profiles" | "lists", id: string) {
     this.transaction(() => {
-      const column = table === "profiles" ? "profileId" : "listId"
-      if (this.get(`SELECT 1 FROM schedules WHERE deleted=0 AND ${column}=?`, id)) {
+      // The original FK stores the first selection. Other IDs live in the schedule spec.
+      const reference =
+        table === "profiles"
+          ? "profileId=?"
+          : "(listId=? OR EXISTS (SELECT 1 FROM json_each(schedules.spec, '$.listIds') WHERE value=?))"
+      const args = table === "profiles" ? [id] : [id, id]
+      if (this.get(`SELECT 1 FROM schedules WHERE deleted=0 AND ${reference}`, ...args)) {
         throw new HttpError(409, "Update or delete the schedule that uses this record first.")
       }
       this.db
         .prepare(
-          `DELETE FROM schedule_events WHERE scheduleId IN (SELECT id FROM schedules WHERE deleted=1 AND ${column}=?)`,
+          `DELETE FROM schedule_events WHERE scheduleId IN (SELECT id FROM schedules WHERE deleted=1 AND ${reference})`,
         )
-        .run(id)
-      this.db.prepare(`DELETE FROM schedules WHERE deleted=1 AND ${column}=?`).run(id)
+        .run(...args)
+      this.db.prepare(`DELETE FROM schedules WHERE deleted=1 AND ${reference}`).run(...args)
       if (!this.db.prepare(`DELETE FROM ${table} WHERE id=?`).run(id).changes) throw missing()
     })
   }
@@ -309,7 +402,7 @@ export class Store {
       row.id,
     )
     return {
-      ...parse<Schedule>(row.spec),
+      ...readSchedule(row.spec),
       id: row.id,
       enabled: Boolean(row.enabled),
       nextAt: row.nextAt,
@@ -326,12 +419,12 @@ export class Store {
   saveSchedule(spec: Schedule, id?: string, now = Date.now()): ScheduleItem {
     return this.transaction(() => {
       this.entity<Profile>("profiles", spec.profileId)
-      this.entity<UrlList>("lists", spec.listId)
+      for (const listId of spec.listIds) this.entity<UrlList>("lists", listId)
       const previous = id ? this.scheduleRow(id) : null
       const sameRule =
         previous &&
-        JSON.stringify(parse<Schedule>(previous.spec).rule) === JSON.stringify(spec.rule) &&
-        parse<Schedule>(previous.spec).timezone === spec.timezone
+        JSON.stringify(readSchedule(previous.spec).rule) === JSON.stringify(spec.rule) &&
+        readSchedule(previous.spec).timezone === spec.timezone
       let anchor: number
       let nextAt: number | null
       try {
@@ -352,7 +445,7 @@ export class Store {
           id,
           JSON.stringify(spec),
           spec.profileId,
-          spec.listId,
+          spec.listIds[0],
           Number(spec.enabled),
           nextAt,
           anchor,
@@ -362,11 +455,7 @@ export class Store {
   }
 
   activateSchedule(id: string, now = Date.now()): ScheduleItem {
-    return this.saveSchedule(
-      { ...parse<Schedule>(this.scheduleRow(id).spec), enabled: true },
-      id,
-      now,
-    )
+    return this.saveSchedule({ ...readSchedule(this.scheduleRow(id).spec), enabled: true }, id, now)
   }
 
   deleteSchedule(id: string) {
@@ -376,13 +465,13 @@ export class Store {
 
   private createRun(
     profileId: string,
-    listId: string,
+    listIds: string[],
     now: number,
     schedule?: ScheduleRow,
     slot?: number,
   ): string {
     const profile = this.entity<Profile>("profiles", profileId)
-    const list = this.entity<UrlList>("lists", listId)
+    const list = mergeLists(listIds.map((id) => this.entity<UrlList>("lists", id)))
     const snapshot: Snapshot = { profile, list, outputRoot: this.settings().outputRoot }
     const id = randomUUID()
     this.db
@@ -392,7 +481,7 @@ export class Store {
         id,
         profile.name,
         list.name,
-        schedule ? parse<Schedule>(schedule.spec).name : null,
+        schedule ? readSchedule(schedule.spec).name : null,
         schedule?.id ?? null,
         slot === undefined ? "manual" : "scheduled",
         now,
@@ -427,20 +516,24 @@ export class Store {
     return id
   }
 
-  enqueue(profileId: string, listId: string, scheduleId?: string): string {
+  enqueue(profileId: string, listIds: string | string[], scheduleId?: string): string {
     return this.transaction(() => {
       const row = scheduleId ? this.scheduleRow(scheduleId) : undefined
       if (row) {
-        const spec = parse<Schedule>(row.spec)
+        const spec = readSchedule(row.spec)
         const duplicate = this.get(
           "SELECT 1 FROM runs WHERE scheduleId=? AND status IN ('queued','running')",
           row.id,
         )
         if (duplicate)
           throw new HttpError(409, "This schedule already has a queued or running capture.")
-        return this.createRun(spec.profileId, spec.listId, Date.now(), row)
+        return this.createRun(spec.profileId, spec.listIds, Date.now(), row)
       }
-      return this.createRun(profileId, listId, Date.now())
+      return this.createRun(
+        profileId,
+        typeof listIds === "string" ? [listIds] : listIds,
+        Date.now(),
+      )
     })
   }
 
@@ -453,7 +546,7 @@ export class Store {
       const record = this.db.prepare("INSERT OR IGNORE INTO schedule_events VALUES (?,?,?,?,?)")
       const advance = this.db.prepare("UPDATE schedules SET nextAt=?, enabled=? WHERE id=?")
       for (const row of due) {
-        const spec = parse<Schedule>(row.spec)
+        const spec = readSchedule(row.spec)
         if (row.nextAt === null) continue
         let slot = row.nextAt
         if (slot < allowFrom) {
@@ -477,7 +570,7 @@ export class Store {
         if (!alreadyRecorded) {
           const runId = alreadyActive
             ? null
-            : this.createRun(spec.profileId, spec.listId, now, row, slot)
+            : this.createRun(spec.profileId, spec.listIds, now, row, slot)
           record.run(row.id, slot, null, runId ? "queued" : "overlapping", runId)
         }
         const following = nextOccurrence(spec, row.anchor, slot)
@@ -683,11 +776,14 @@ export class Store {
     ).map((row) => ({ ...publicArtifact(row), relative: row.relative }))
   }
 
-  runDetail(id: string): RunDetail {
+  runDetail(id: string, includePaths = false): RunDetail {
     const row = this.runRow(id)
-    const captures = this.captures(id).map((capture) =>
-      present(capture, this.fileRows(row.id, capture.id).map(publicArtifact)),
-    )
+    const captures = this.captures(id).map((capture) => {
+      const result = present(capture, this.fileRows(row.id, capture.id).map(publicArtifact))
+      return includePaths && row.directory && result.artifacts.length
+        ? { ...result, directory: join(row.directory, capture.relative) }
+        : result
+    })
     const { name, list, schedule, source, status, createdAt, startedAt, endedAt, firstUrl, error } =
       row
     return {

@@ -201,6 +201,8 @@ export function displayUrl(value: string): string {
   return url.href
 }
 
+export const maxListEntries = 250
+
 export const listSchema = z.object({
   name: z.string().trim().min(1).max(100),
   entries: z
@@ -223,15 +225,30 @@ export const listSchema = z.object({
       }),
     )
     .min(1)
-    .max(250),
+    .max(maxListEntries),
 })
 
 const localDate = z.iso.datetime({ local: true }).refine((value) => !value.endsWith("Z"))
 
-export const scheduleSchema = z.object({
-  name: z.string().trim().min(1).max(100),
+export const captureSelection = z.object({
   profileId: z.string().uuid(),
-  listId: z.string().uuid(),
+  listIds: z
+    .array(z.string().uuid())
+    .min(1)
+    .refine((ids) => new Set(ids).size === ids.length, "Choose each URL list only once."),
+})
+
+// Accept old API requests and schedules stored before multi-list selection.
+export function withListIds(value: unknown) {
+  if (value && typeof value === "object" && "listId" in value && !("listIds" in value)) {
+    const { listId, ...rest } = value
+    return { ...rest, listIds: [listId] }
+  }
+  return value
+}
+
+export const scheduleSchema = captureSelection.extend({
+  name: z.string().trim().min(1).max(100),
   enabled: z.boolean(),
   timezone: boundedText.refine(zoned, "Invalid time zone"),
   rule: z.discriminatedUnion("type", [
@@ -258,6 +275,20 @@ export type Status = (typeof statuses)[number]
 export type Profile = z.infer<typeof profileSchema>
 export type UrlList = z.infer<typeof listSchema>
 export type UrlEntry = UrlList["entries"][number]
+export function mergeLists(lists: UrlList[]): UrlList {
+  const entries: UrlEntry[] = []
+  const seen = new Map<string, number>()
+  for (const [index, list] of lists.entries()) {
+    for (const entry of list.entries) {
+      const key = JSON.stringify([entry.url, entry.readySelector, entry.hideSelector])
+      // Keep intentional repeats within a list, skip overlaps from later lists.
+      if (!seen.has(key)) seen.set(key, index)
+      if (seen.get(key) === index) entries.push(entry)
+    }
+  }
+  return { name: lists.map((list) => list.name).join(", "), entries }
+}
+
 export type Schedule = z.infer<typeof scheduleSchema>
 export type Rule = Schedule["rule"]
 export type Entity<T> = T & { id: string }
@@ -305,7 +336,10 @@ export type Run = {
   completed: number
   error: string | null
 }
-export type RunDetail = Run & { captures: Capture[]; artifacts: Artifact[] }
+export type RunDetail = Run & {
+  captures: (Capture & { directory?: string })[]
+  artifacts: Artifact[]
+}
 export const privacySettingsSchema = z.object({
   automaticUpdates: z.boolean(),
   allowExtensionDownload: z.boolean(),

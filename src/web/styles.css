@@ -211,6 +211,10 @@ pre {
   min-width: 0;
 }
 .topbar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  gap: 8px;
   min-height: 66px;
   display: flex;
   align-items: center;
@@ -231,7 +235,16 @@ pre {
 .breadcrumbs .crumb-divider {
   color: #9ea59a;
 }
+.standalone-preview > .local-indicator {
+  position: sticky;
+  top: 0;
+  background: var(--canvas);
+  padding: 8px 12px;
+  z-index: 2;
+}
 .local-indicator {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -685,6 +698,12 @@ td small {
   max-width: 660px;
   padding: 22px;
 }
+.settings > .helper-card {
+  margin: 0;
+}
+.settings .check input {
+  flex-shrink: 0;
+}
 .form-section {
   display: grid;
   gap: 14px;
@@ -702,6 +721,12 @@ td small {
   color: #d2dfcd;
   font-size: 0.83rem;
   font-weight: 670;
+}
+label:has(> :required:enabled) > span:first-child::after,
+.required-group::after {
+  content: "\00a0*" / "";
+  color: #ffaba3;
+  font-weight: 700;
 }
 .form label small {
   font-weight: 400;
@@ -745,6 +770,44 @@ textarea {
   align-items: center;
   gap: 8px;
 }
+.list-picker {
+  min-width: 0;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+.list-picker legend {
+  padding: 0;
+  font-size: 0.83rem;
+  font-weight: 670;
+}
+.list-options {
+  margin: 7px 0;
+  max-height: 232px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  background: var(--control);
+  border-radius: 7px;
+}
+.list-options label {
+  cursor: pointer;
+  padding: 11px;
+}
+.list-options label + label {
+  border-top: 1px solid var(--line);
+}
+.list-options label:has(:checked),
+.list-options label:hover {
+  background: var(--surface);
+}
+.list-options span {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.list-options input,
+.list-options small {
+  flex-shrink: 0;
+}
 .choices {
   display: flex;
   flex-wrap: wrap;
@@ -759,6 +822,11 @@ textarea {
   color: #d2dfcd;
   font-size: 0.83rem;
 }
+.bulk-actions small {
+  flex: 1 1 220px;
+  align-self: center;
+}
+.bulk-actions,
 .form-actions {
   display: flex;
   gap: 7px;
@@ -924,7 +992,13 @@ details[open] > summary {
   color: var(--muted);
   font-size: 0.8rem;
 }
-.run-summary .file-tabs {
+.run-files {
+  margin-bottom: 13px;
+}
+.run-files pre {
+  max-height: 40vh;
+}
+.run-summary > button {
   margin-left: auto;
 }
 .run-summary progress {
@@ -981,13 +1055,53 @@ details[open] > summary {
 .preview {
   min-width: 0;
 }
+.capture-folder {
+  margin-top: 6px;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.capture-folder code {
+  user-select: all;
+  color: var(--ink);
+}
+.preview-note {
+  padding: 10px 13px;
+  font-size: 0.83rem;
+  color: var(--muted);
+}
+.html-preview {
+  overflow: auto;
+  max-height: 70vh;
+  background: var(--canvas);
+}
+.html-preview iframe {
+  display: block;
+  background: white;
+  color-scheme: light;
+  border: 0;
+  margin: auto;
+}
+.source-editor {
+  height: 70vh;
+  width: 100%;
+  overflow: hidden;
+}
+.standalone-preview .source-editor {
+  height: calc(100dvh - 70px);
+}
+.standalone-preview .html-preview {
+  max-height: none;
+}
 .preview-bar {
+  flex-wrap: wrap;
+  gap: 8px;
   display: flex;
   justify-content: space-between;
   align-items: center;
   padding: 9px 13px;
 }
 .preview-bar > div {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -1052,6 +1166,12 @@ pre {
   }
 }
 @media (max-width: 720px) {
+  .settings .form-actions .button,
+  .settings .helper-card > .button,
+  .settings .update-actions,
+  .settings .update-actions .button {
+    width: 100%;
+  }
   .shell {
     grid-template-columns: minmax(0, 1fr);
   }

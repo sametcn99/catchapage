@@ -131,8 +131,9 @@ export function ShareScreenshot({ image }: { image: string }) {
         <div className="share-coordinates">
           {(["x", "y", "width", "height"] as const).map((key) => (
             <label key={key}>
-              {key}
+              <span>{key}</span>
               <input
+                required
                 type="number"
                 min={0}
                 value={Number.isNaN(manual[key]) ? "" : manual[key]}

@@ -1,3 +1,4 @@
+import { manageTray } from "./tray.js"
 import { randomUUID } from "node:crypto"
 import { createWriteStream, existsSync } from "node:fs"
 import { mkdir, rename, rm, writeFile } from "node:fs/promises"
@@ -111,7 +112,7 @@ async function processRun(
   ).catch((error) => console.error(redactMessage(String(error), urls)))
 }
 
-export async function worker(dataDir: string, persistent: boolean) {
+export async function worker(dataDir: string, persistent: boolean, entry?: string | null) {
   const store = new Store(dataDir)
   const token = randomUUID()
   const quitting = new AbortController()
@@ -119,6 +120,7 @@ export async function worker(dataDir: string, persistent: boolean) {
   process.on("SIGTERM", stop)
   process.on("SIGINT", stop)
   let timer: ReturnType<typeof setInterval> | undefined
+  let tray: ReturnType<typeof manageTray> | undefined
   let acquired = false
   let leaseLost = false
   const pause = windowsUpdatePauseFile(dataDir)
@@ -136,6 +138,7 @@ export async function worker(dataDir: string, persistent: boolean) {
       await delay(750)
     }
     if (!acquired) return
+    if (entry !== undefined) tray = manageTray(store, entry)
     for (const run of store.abandoned(token)) {
       if (run.directory) {
         await recoverPublished(store, run.id, run.directory, token).catch((error) =>
@@ -203,6 +206,7 @@ export async function worker(dataDir: string, persistent: boolean) {
       }
     }
   } finally {
+    tray?.close()
     clearInterval(timer)
     process.off("SIGTERM", stop)
     process.off("SIGINT", stop)

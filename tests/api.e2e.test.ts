@@ -47,8 +47,8 @@ async function createList(request: LocalRequest, name: string, url: string) {
 
 test("the update API authenticates, verifies installers and issues a one-use browser download", async () => {
   const root = await mkdtemp(join(tmpdir(), "catchapage-update-api-"))
-  const suffix = updatePackageSuffix(process.platform, process.arch, true)
-  const portable = updatePackageSuffix(process.platform, process.arch, false)
+  const suffix = updatePackageSuffix(process.platform, process.arch)
+  const portable = updatePackageSuffix(process.platform, process.arch, "run")
   const tag = "v99.0.0"
   const bytes = Buffer.from("example update package")
   const assets = Array.from(new Set([suffix, portable]), (target) => {
@@ -120,7 +120,7 @@ test("schedule API reports invalid local times without changing existing drafts"
     const draft: Schedule = {
       name: "Original schedule",
       profileId: profile.id,
-      listId: list.id,
+      listIds: [list.id],
       enabled: false,
       timezone: "America/New_York",
       rule: { type: "once", local: "2030-01-06T09:00" },
@@ -130,6 +130,16 @@ test("schedule API reports invalid local times without changing existing drafts"
       201,
     )
     const path = `/schedules/${created.schedule.id}`
+    const other = await createList(request, "Also scheduled", "http://second.test")
+    for (const listIds of [[], [list.id, list.id]]) {
+      await expectResponse(await request(path, "PUT", { ...draft, listIds }), 400)
+      await expectResponse(await request("/runs", "POST", { profileId: profile.id, listIds }), 400)
+    }
+    await expectResponse(
+      await request(path, "PUT", { ...draft, listIds: [list.id, other.id] }),
+      200,
+    )
+    await expectResponse(await request(`/lists/${other.id}`, "DELETE"), 409)
 
     const invalidZone = await expectResponse<{ error: string }>(
       await request(path, "PUT", { ...draft, timezone: "Invalid/Timezone" }),
@@ -158,12 +168,14 @@ test("schedule API reports invalid local times without changing existing drafts"
     )
     assert.match(past.error, /time in the future/)
     const [saved] = await expectResponse<ScheduleItem[]>(await request("/schedules"), 200)
+    assert.deepEqual(saved.listIds, [list.id, other.id])
     assert.equal(saved.name, draft.name)
     assert.deepEqual(saved.rule, draft.rule)
     assert.equal(saved.nextAt, null)
     await expectResponse(await request(`/profiles/${profile.id}`, "DELETE"), 409)
     await expectResponse(await request(`/lists/${list.id}`, "DELETE"), 409)
     await expectResponse(await request(path, "DELETE"), 200)
+    await expectResponse(await request(`/lists/${other.id}`, "DELETE"), 200)
     await expectResponse(await request(`/profiles/${profile.id}`, "DELETE"), 200)
     await expectResponse(await request(`/lists/${list.id}`, "DELETE"), 200)
     assert.deepEqual(await expectResponse(await request("/schedules"), 200), [])

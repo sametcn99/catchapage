@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Transform } from "node:stream"
 import { pipeline } from "node:stream/promises"
+import { appImage } from "./runtime.js"
 import type { UpdateInfo } from "../model.js"
 
 const repository = "sametcn99/catchapage"
@@ -25,11 +26,58 @@ export const installedVersion =
     : (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"))
         .version as string)
 
-export function updatePackageSuffix(platform: string, arch: string, debian: boolean) {
+export function linuxPackage(release: string) {
+  const ids = [...release.matchAll(/^(?:ID|ID_LIKE)=(.*)$/gm)].flatMap((match) =>
+    match[1].toLowerCase().split(/["'\s]+/),
+  )
+  if (ids.some((id) => ["debian", "ubuntu", "linuxmint"].includes(id))) return "deb"
+  if (ids.some((id) => ["arch", "archlinux", "manjaro"].includes(id))) return "pkg.tar.zst"
+  if (
+    ids.some((id) =>
+      [
+        "rhel",
+        "fedora",
+        "centos",
+        "suse",
+        "opensuse",
+        "opensuse-leap",
+        "opensuse-tumbleweed",
+        "rocky",
+        "almalinux",
+        "amzn",
+      ].includes(id),
+    )
+  )
+    return "rpm"
+  return "run"
+}
+
+function installedLinuxPackage() {
+  if (appImage) return "AppImage"
+  if (
+    process.execPath.endsWith("/.local/opt/catchapage/Catchapage") ||
+    existsSync("/run/ostree-booted")
+  )
+    return "run"
+  for (const path of ["/etc/os-release", "/usr/lib/os-release"]) {
+    try {
+      return linuxPackage(readFileSync(path, "utf8"))
+    } catch {
+      /* Try the vendor fallback. */
+    }
+  }
+  return "run"
+}
+
+export function updatePackageSuffix(
+  platform: string,
+  arch: string,
+  format?: ReturnType<typeof linuxPackage> | "AppImage",
+) {
   if (arch !== "x64" && arch !== "arm64") return undefined
   if (platform === "win32") return `windows-${arch}-setup.exe`
   if (platform === "darwin") return `macos-${arch}.pkg`
-  if (platform === "linux") return `linux-${arch}.${debian ? "deb" : "zip"}`
+  if (platform === "linux") return `linux-${arch}.${format ?? installedLinuxPackage()}`
 }
 
 function selectPackage(assets: unknown, tag: string, suffix: string): UpdatePackage | undefined {
@@ -107,7 +155,7 @@ export function createUpdateChecker(
   request: Request = fetch,
   currentVersion = installedVersion,
   clock = Date.now,
-  suffix = updatePackageSuffix(process.platform, process.arch, existsSync("/etc/debian_version")),
+  suffix = updatePackageSuffix(process.platform, process.arch),
 ) {
   let cached: { value: UpdateInfo; expires: number } | undefined
   let inFlight: Promise<UpdateInfo> | undefined

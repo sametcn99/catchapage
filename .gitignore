@@ -9,3 +9,5 @@ playwright-report/
 test-results/
 *.tsbuildinfo
 .DS_Store
+
+__pycache__/

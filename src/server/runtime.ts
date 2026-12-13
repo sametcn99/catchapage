@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process"
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { access } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
@@ -15,8 +15,29 @@ let runtime: typeof import("playwright") | undefined
 export const browserRuntime = (): typeof import("playwright") =>
   (runtime ??= require("playwright") as typeof import("playwright"))
 
+declare const CATCHAPAGE_MUSL: boolean | undefined
+const musl = typeof CATCHAPAGE_MUSL !== "undefined" && CATCHAPAGE_MUSL
+export function systemChromium() {
+  if (!musl) return undefined
+  return (
+    ["/usr/bin/chromium", "/usr/bin/chromium-browser"].find((path) => existsSync(path)) ??
+    "/usr/bin/chromium"
+  )
+}
+
+export const appImage =
+  isExecutable && process.platform === "linux" && process.env.CATCHAPAGE_APPIMAGE?.startsWith("/")
+    ? process.env.CATCHAPAGE_APPIMAGE
+    : undefined
+export const applicationPath = appImage || process.execPath
+export const extractAppImage = Boolean(
+  appImage && dirname(process.execPath).includes("/appimage_extracted_"),
+)
+
 export function applicationCommand(entry: string | null, ...args: string[]) {
-  return entry ? [process.execPath, "--no-env-file", entry, ...args] : [process.execPath, ...args]
+  return entry
+    ? [process.execPath, "--no-env-file", entry, ...args]
+    : [applicationPath, ...(extractAppImage ? ["--appimage-extract-and-run"] : []), ...args]
 }
 
 export async function prepareExecutable(dataDir: string) {
@@ -90,11 +111,19 @@ export async function prepareExecutable(dataDir: string) {
   return {
     web,
     browserReady: () =>
-      access(browserRuntime().chromium.executablePath()).then(
+      access(systemChromium() ?? browserRuntime().chromium.executablePath()).then(
         () => true,
         () => false,
       ),
-    installBrowser: install,
+    installBrowser: musl
+      ? async () => {
+          const browser = systemChromium()
+          if (!browser || !existsSync(browser))
+            throw new Error(
+              "Install the Chromium package with your Linux package manager, then reload Catchapage.",
+            )
+        }
+      : install,
   }
 }
 

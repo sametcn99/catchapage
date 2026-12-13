@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { promisify } from "node:util"
 import type { Background } from "../model.js"
-import { applicationCommand } from "./runtime.js"
+import { applicationCommand, applicationPath, extractAppImage } from "./runtime.js"
 import { LEASE_MS, type Store } from "./store.js"
 
 const exec = promisify(execFile)
@@ -51,7 +51,7 @@ export async function installLinuxLauncher(executable: string) {
 Type=Application
 Name=Catchapage
 Comment=Capture web pages locally
-Exec="${command}"
+Exec="${command}"${extractAppImage ? " --appimage-extract-and-run" : ""}
 Icon=web-browser
 Terminal=false
 Categories=Network;
@@ -112,7 +112,7 @@ export class WorkerService {
     const hash = createHash("sha256").update(resolve(dataDir)).digest("hex").slice(0, 12)
     this.name = `catchapage-${hash}`
     this.args = applicationCommand(entry, "--worker", "--data-dir", dataDir)
-    this.repair = entry ? "bun start --register-worker" : `"${process.execPath}" --register-worker`
+    this.repair = entry ? "bun start --register-worker" : `"${applicationPath}" --register-worker`
     this.guiDomain = `gui/${process.getuid?.() ?? 0}`
     this.configPath =
       platform === "linux"

@@ -14,7 +14,10 @@ const { values } = parseArgs({
 })
 const host = process.platform === "win32" ? "windows" : process.platform
 const target = values.target ?? `bun-${host}-${process.arch}`
-if (!/^bun-(?:linux|darwin|windows)-(?:x64|arm64)(?:-baseline|-modern)?$/.test(target)) {
+if (
+  !/^bun-linux-(x64|arm64)-musl$/.test(target) &&
+  !/^bun-(?:linux|darwin|windows)-(?:x64|arm64)(?:-baseline|-modern)?$/.test(target)
+) {
   throw new Error(
     "Use a Bun executable target such as bun-linux-x64, bun-windows-x64 or bun-darwin-arm64.",
   )
@@ -55,10 +58,15 @@ try {
       `--target=${target}`,
       "--external",
       "playwright",
+      // dbus-next only probes X11 when no bus address is supplied. We always pass one.
+      "--external",
+      "x11",
       "--no-compile-autoload-dotenv",
       "--no-compile-autoload-bunfig",
       "--define",
       `CATCHAPAGE_EXECUTABLE_VERSION=${JSON.stringify(version)}`,
+      "--define",
+      `CATCHAPAGE_MUSL=${target.endsWith("-musl")}`,
       "--asset",
       "dist/web",
       "--asset",

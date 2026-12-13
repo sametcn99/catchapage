@@ -1,10 +1,12 @@
-import { spawn } from "node:child_process"
+import { randomUUID } from "node:crypto"
+import { existingLaunch } from "./instance.js"
+import { openBrowser } from "./tray.js"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
 import { serve } from "./http.js"
 import { defaultDataDir, installLinuxLauncher, WorkerService } from "./platform.js"
-import { isExecutable, prepareExecutable } from "./runtime.js"
+import { applicationPath, isExecutable, prepareExecutable } from "./runtime.js"
 import { installedVersion } from "./updates.js"
 import { worker } from "./worker.js"
 
@@ -14,6 +16,7 @@ async function main() {
       port: { type: "string", default: "4318" },
       "data-dir": { type: "string" },
       "no-open": { type: "boolean" },
+      "tray-helper": { type: "boolean" },
       worker: { type: "boolean" },
       drain: { type: "boolean" },
       "register-worker": { type: "boolean" },
@@ -24,6 +27,12 @@ async function main() {
       version: { type: "boolean" },
     },
   })
+  if (values["tray-helper"]) {
+    if (process.platform !== "linux") throw new Error("Unexpected tray helper platform.")
+    const { linuxTray } = await import("./tray-linux.js")
+    await linuxTray()
+    return
+  }
   if (values.version) {
     console.log(`Catchapage ${installedVersion}`)
     return
@@ -31,10 +40,30 @@ async function main() {
   if (values["install-launcher"]) {
     if (!isExecutable)
       throw new Error("Use the standalone executable to install the application launcher.")
-    console.log(`Catchapage launcher: ${await installLinuxLauncher(process.execPath)}`)
+    console.log(`Catchapage launcher: ${await installLinuxLauncher(applicationPath)}`)
     return
   }
   const dataDir = resolve(values["data-dir"] ?? defaultDataDir())
+  const port = Number(values.port)
+  const interactive =
+    !values.worker &&
+    !values.drain &&
+    !values["install-browser"] &&
+    !values["register-worker"] &&
+    !values["unregister-worker"] &&
+    !values["with-deps"]
+  if (interactive && (!Number.isInteger(port) || port < 0 || port > 65535))
+    throw new Error("Invalid port.")
+  // Explicit ephemeral headless launches are independent for automation.
+  const instance = interactive && !(port === 0 && values["no-open"]) ? randomUUID() : undefined
+  function present(link: string) {
+    console.log(`Catchapage: ${link}`)
+    if (!values["no-open"]) openBrowser(link)
+  }
+  if (instance) {
+    const active = await existingLaunch(dataDir)
+    if (active) return present(active)
+  }
   const executable = await prepareExecutable(dataDir)
   if (values["install-browser"]) {
     if (!executable) throw new Error("Use bun run setup in a source checkout.")
@@ -44,7 +73,7 @@ async function main() {
   if (values["with-deps"]) throw new Error("--with-deps requires --install-browser.")
   const entry = executable ? null : fileURLToPath(import.meta.url)
   if (values.worker || values.drain) {
-    await worker(dataDir, Boolean(values.worker))
+    await worker(dataDir, Boolean(values.worker), entry)
     return
   }
   const service = new WorkerService(dataDir, entry)
@@ -56,39 +85,37 @@ async function main() {
     await service.uninstall()
     return
   }
-  const port = Number(values.port)
-  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("Invalid port.")
   const { server, link } = await serve({
     dataDir,
     entry,
     webDir: entry ? join(dirname(entry), "..", "web") : "",
     executable,
     port,
+    instance,
   })
-  console.log(`Catchapage: ${link}`)
+  if (instance) {
+    // Another launch may have won while the executable was unpacking.
+    try {
+      const active = await existingLaunch(dataDir, {
+        instance,
+        port: Number(new URL(link).port || "80"),
+      })
+      if (active) {
+        server.close()
+        return present(active)
+      }
+    } catch (error) {
+      server.close()
+      throw error
+    }
+  }
   const stop = () => {
     server.close()
     server.closeIdleConnections()
   }
   process.once("SIGTERM", stop)
   process.once("SIGINT", stop)
-  if (!values["no-open"]) {
-    const commands =
-      process.platform === "darwin"
-        ? ["open", link]
-        : process.platform === "win32"
-          ? ["rundll32.exe", "url.dll,FileProtocolHandler", link]
-          : ["xdg-open", link]
-    const browser = spawn(commands[0], commands.slice(1), {
-      detached: true,
-      stdio: "ignore",
-      windowsHide: true,
-    })
-    browser.on("error", () =>
-      console.error("Could not open the browser. Open the link printed in the terminal."),
-    )
-    browser.unref()
-  }
+  present(link)
 }
 
 main().catch((error) => {

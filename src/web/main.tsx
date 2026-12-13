@@ -1,9 +1,7 @@
-import { useState } from "react"
-import { createRoot } from "react-dom/client"
 import {
   ArrowDownRight,
-  ArrowUpRight,
   ArrowRight,
+  ArrowUpRight,
   CalendarClock,
   Camera,
   Check,
@@ -18,21 +16,25 @@ import {
   SlidersHorizontal,
   X,
 } from "lucide-react"
+import { useState } from "react"
+import { createRoot } from "react-dom/client"
 import type { Background, Run, Status, UpdateInfo } from "../model.js"
-import { EditProfile, EditList, SettingsPage, SetupList } from "./setup.js"
-import { StartCapture, Runs, RunTable, RunView } from "./runs.js"
+import { PreviewPage, Runs, RunTable, RunView, StartCapture } from "./runs.js"
 import { EditSchedule, Schedules } from "./schedules.js"
+import { EditList, EditProfile, SettingsPage, SetupList } from "./setup.js"
 import {
+  api,
   type Catalog,
   Empty,
   ErrorBox,
   Link,
   PageTitle,
-  api,
+  LocalPort,
+  resumeSession,
   setSession,
+  useAction,
   useData,
   useRoute,
-  useAction,
 } from "./ui.js"
 import { UpdatesCard } from "./updates.js"
 import "@fontsource-variable/inter"
@@ -225,6 +227,11 @@ function Dashboard() {
   )
 }
 
+function confirmLeave(event: BeforeUnloadEvent) {
+  event.preventDefault()
+  event.returnValue = true
+}
+
 function App() {
   const route = useRoute()
   const updates = useData<UpdateInfo | null>("/updates")
@@ -255,6 +262,7 @@ function App() {
           <SettingsPage
             updates={
               <UpdatesCard
+                onExit={() => window.removeEventListener("beforeunload", confirmLeave)}
                 update={update}
                 busy={refresh.busy}
                 error={refresh.error || updates.error}
@@ -298,9 +306,7 @@ function App() {
                 v{update.latestVersion} available <ArrowUpRight size={14} />
               </a>
             )}
-            <div className="local-indicator">
-              <span /> Local workspace
-            </div>
+            <LocalPort />
           </div>
         </header>
         <main id="main-content" key={route.path}>
@@ -319,18 +325,35 @@ async function start() {
   try {
     if (access) {
       history.replaceState({}, "", location.pathname + location.search)
-      const session = await api<{ token: string }>("/session", "POST", { token: access })
-      setSession(session.token)
+      try {
+        const session = await api<{ token: string }>("/session", "POST", { token: access })
+        await setSession(session.token)
+      } catch (error) {
+        // A bookmark may still include a launch fragment that has already been used.
+        await resumeSession().catch(() => {
+          throw error
+        })
+      }
     } else {
-      await api("/overview")
+      await resumeSession()
     }
-    root.render(<App />)
+    const preview = /^\/preview\/([a-f0-9-]+)\/([a-f0-9-]+)$/.exec(location.pathname)
+    if (preview) {
+      window.opener = null
+      document.title = "HTML preview · Catchapage"
+      root.render(<PreviewPage id={preview[1]} fileId={preview[2]} />)
+    } else {
+      window.addEventListener("beforeunload", confirmLeave)
+      root.render(<App />)
+    }
   } catch (error) {
     root.render(
       <main className="auth-error">
         <Brand />
-        <PageTitle title="Local session required">
-          Restart Catchapage and open its new launch link.
+        <LocalPort />
+        <PageTitle title="Connect to Catchapage">
+          Open Catchapage from the app launcher or system tray to reconnect. Your current runs will
+          continue.
         </PageTitle>
         <ErrorBox>{(error as Error).message}</ErrorBox>
       </main>,

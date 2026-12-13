@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>Catchapage</title>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="#141923"/>
+  <path stroke="#67e8c5" stroke-width="8" stroke-linecap="round" fill="none" d="M24 46V26h20m40 0h20v20m0 36v20H84m-40 0H24V82"/>
+  <rect x="39" y="39" width="50" height="50" rx="7" fill="#eef6ff"/>
+  <path stroke="#141923" stroke-width="5" d="M39 54h50M48 66h32M48 77h19"/>
+</svg>

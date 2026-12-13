@@ -269,7 +269,7 @@ test("scheduled Chromium captures proxy pages and subresources and fail when the
           enabled: true,
           timezone: "UTC",
           profileId: profile.id,
-          listId: list.id,
+          listIds: [list.id],
           rule: { type: "interval", every: 1, unit: "minute" },
         },
         undefined,

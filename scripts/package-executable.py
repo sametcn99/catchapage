@@ -75,38 +75,9 @@ def build_installer(executable, stage, archive, platform, cpu, version):
         finally:
             properties.unlink(missing_ok=True)
     else:
-        output = archive.with_suffix(".deb")
-        debian_arch = {"x64": "amd64", "arm64": "arm64"}[cpu]
-        with tempfile.TemporaryDirectory(prefix="catchapage-deb-") as directory:
-            root = Path(directory)
-            root.chmod(0o755)
-            files = root / "usr" / "lib" / "catchapage"
-            applications = root / "usr" / "share" / "applications"
-            docs = root / "usr" / "share" / "doc" / "catchapage"
-            commands = root / "usr" / "bin"
-            control = root / "DEBIAN"
-            for folder in (files, applications, docs, commands, control):
-                folder.mkdir(parents=True)
-            shutil.copy2(executable, files / "Catchapage")
-            (commands / "catchapage").symlink_to("../lib/catchapage/Catchapage")
-            shutil.copyfile(ROOT / "LICENSE", docs / "copyright")
-            (applications / "catchapage.desktop").write_text(
-                "[Desktop Entry]\nType=Application\nName=Catchapage\n"
-                "Comment=Capture web pages locally\nExec=catchapage\nIcon=web-browser\n"
-                "Terminal=false\nCategories=Network;\nStartupNotify=false\n",
-                encoding="utf-8",
-            )
-            (control / "control").write_text(
-                f"Package: catchapage\nVersion: {version}\nArchitecture: {debian_arch}\n"
-                "Section: web\nPriority: optional\n"
-                "Maintainer: Catchapage contributors <sametcn99@users.noreply.github.com>\n"
-                "Depends: libc6, xdg-utils\n"
-                "Homepage: https://github.com/sametcn99/catchapage\n"
-                "Description: Local web page capture and archiving\n"
-                " Capture pages on a schedule and save screenshots and HTML archives.\n",
-                encoding="utf-8",
-            )
-            subprocess.run(["dpkg-deb", "--build", "--root-owner-group", root, output], check=True)
+        from linux_packages import build_linux
+
+        return build_linux(executable, archive, cpu, version)
     print(output)
 
 

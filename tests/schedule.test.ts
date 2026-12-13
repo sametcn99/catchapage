@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { Database } from "bun:sqlite"
 import { test } from "bun:test"
 import {
   type Schedule,
@@ -77,7 +78,7 @@ test("wall time skips nonexistent hours and uses the first occurrence of a repea
   const schedule: Schedule = {
     name: "Daily",
     profileId: "",
-    listId: "",
+    listIds: [""],
     timezone,
     enabled: true,
     rule: { type: "daily", time: "01:30" },
@@ -112,7 +113,7 @@ test("durable queue skips missed slots, deduplicates, protects running work and 
       {
         name: "Interval",
         profileId: profile.id,
-        listId: list.id,
+        listIds: [list.id],
         timezone: "UTC",
         enabled: true,
         rule: { type: "interval", every: 1, unit: "minute" },
@@ -183,7 +184,7 @@ test("pause and resume keep the interval phase, and deletion preserves an alread
     const spec: Schedule = {
       name: "Run every five minutes",
       profileId: profile.id,
-      listId: list.id,
+      listIds: [list.id],
       timezone: "UTC",
       enabled: true,
       rule: { type: "interval", every: 5, unit: "minute" },
@@ -225,7 +226,7 @@ test("a missed one-time schedule is recorded exactly once and does not create a 
       {
         name: "Once",
         profileId: profile.id,
-        listId: list.id,
+        listIds: [list.id],
         timezone: "UTC",
         enabled: true,
         rule: { type: "once", local: "2026-11-10T00:05" },
@@ -302,5 +303,65 @@ test("a replaced worker cannot claim jobs or record results with a stale lease",
     oldWorker.close()
     newWorker.close()
     await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("manual and scheduled runs combine lists, preserving readiness and queued snapshots", async () => {
+  const folder = await mkdtemp(join(tmpdir(), "catchapage-lists-"))
+  const store = new Store(folder)
+  try {
+    const profile = store.save("profiles", defaultProfile)
+    const entry = { url: "https://one.test/", readySelector: "", hideSelector: "" }
+    const a = store.save("lists", { name: "A", entries: [entry] })
+    const b = store.save("lists", {
+      name: "B",
+      entries: [entry, { ...entry, readySelector: "main" }],
+    })
+    const listIds = [a.id, b.id]
+    const manual = store.enqueue(profile.id, listIds)
+    assert.equal(store.runDetail(manual).list, "A, B")
+    assert.equal(store.runDetail(manual).total, 2 * profile.devices.length)
+    const now = Date.parse("2026-11-10T00:00:00Z")
+    const schedule = store.saveSchedule(
+      {
+        name: "Both",
+        profileId: profile.id,
+        listIds,
+        timezone: "UTC",
+        enabled: true,
+        rule: { type: "interval", every: 1, unit: "minute" },
+      },
+      undefined,
+      now,
+    )
+    store.save("lists", { name: "Edited", entries: [{ ...entry, url: "https://two.test/" }] }, b.id)
+    store.planDue(now + 60000, now)
+    const run = store.schedules()[0].history[0].runId
+    assert.ok(run)
+    assert.equal(store.runDetail(run).list, "A, Edited")
+    assert.deepEqual(
+      JSON.parse(store.runRow(run).snapshot).list.entries.map((e: { url: string }) => e.url),
+      [entry.url, "https://two.test/"],
+    )
+    assert.equal(JSON.parse(store.runRow(manual).snapshot).list.entries[1].readySelector, "main")
+    store.saveSchedule({ ...schedule, listIds: [a.id] }, schedule.id, now + 60000)
+    store.delete("lists", b.id)
+    assert.deepEqual(store.schedules()[0].listIds, [a.id])
+    // Recreate the single-list JSON persisted by earlier releases.
+    const legacy = new Database(join(folder, "catchapage.sqlite"))
+    try {
+      legacy.run(
+        "UPDATE schedules SET spec=json_set(json_remove(spec, '$.listIds'), '$.listId', listId)",
+      )
+    } finally {
+      legacy.close()
+    }
+    assert.deepEqual(store.schedules()[0].listIds, [a.id])
+    store.cancelRun(run)
+    const previous = store.enqueue("", "", schedule.id)
+    assert.equal(store.runDetail(previous).list, "A")
+  } finally {
+    store.close()
+    await rm(folder, { recursive: true, force: true })
   }
 })

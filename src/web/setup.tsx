@@ -1,4 +1,4 @@
-import { type FormEvent, type ReactNode, useState } from "react"
+import { type FormEvent, type ReactNode, useMemo, useState } from "react"
 import {
   ArrowLeft,
   ArrowRight,
@@ -21,6 +21,7 @@ import {
   type UrlList,
   defaultProfile,
   defaultStorage,
+  maxListEntries,
   deviceLabels,
   devices,
 } from "../model.js"
@@ -37,6 +38,8 @@ import {
   useAction,
   useData,
 } from "./ui.js"
+
+import { extractUrls, newUrls } from "./bulk-urls.js"
 
 function Remove({
   label,
@@ -374,7 +377,7 @@ function ProfileForm({
       <section className="card form-section">
         <h2>Profile and devices</h2>
         <label>
-          Profile name
+          <span>Profile name</span>
           <input
             required
             maxLength={100}
@@ -383,7 +386,7 @@ function ProfileForm({
           />
         </label>
         <fieldset className="choices">
-          <legend>Devices to capture</legend>
+          <legend className="required-group">Devices to capture</legend>
           {devices.map((device) => {
             const Icon = deviceIcons[device]
             return (
@@ -422,7 +425,7 @@ function ProfileForm({
         <div className="field-grid three">
           {timingFields.map(([key, title, min, max]) => (
             <label key={key}>
-              {title}
+              <span>{title}</span>
               <input
                 type="number"
                 required
@@ -489,6 +492,7 @@ function ProfileForm({
         <label>
           <span id="network-policy-label">Network access</span>
           <select
+            required
             aria-labelledby="network-policy-label"
             value={access}
             onChange={(event) => setAccess(event.target.value as typeof access)}
@@ -506,7 +510,7 @@ function ProfileForm({
         </label>
         {access === "trusted" && (
           <label>
-            Trusted origins
+            <span>Trusted origins</span>
             <textarea
               rows={4}
               required
@@ -542,7 +546,7 @@ function ProfileForm({
         )}
         {(access === "public" || access === "proxy") && (
           <label>
-            Allowed destination ports
+            <span>Allowed destination ports</span>
             <input required value={ports} onChange={(event) => setPorts(event.target.value)} />
             <small>Separate port numbers with commas.</small>
           </label>
@@ -550,7 +554,7 @@ function ProfileForm({
         {(access === "legacy" || access === "proxy") && (
           <>
             <label>
-              SOCKS5 proxy
+              <span>SOCKS5 proxy</span>
               <input
                 type="text"
                 required={access === "proxy"}
@@ -572,7 +576,7 @@ function ProfileForm({
         {access === "proxy" && (
           <>
             <label>
-              DNS-over-HTTPS resolver
+              <span>DNS-over-HTTPS resolver</span>
               <input
                 type="url"
                 required
@@ -598,6 +602,7 @@ function ProfileForm({
         <label>
           <span id="profile-dns-label">DNS</span>
           <select
+            required={!proxyEnabled}
             aria-labelledby="profile-dns-label"
             disabled={proxyEnabled}
             value={dnsMode}
@@ -609,8 +614,9 @@ function ProfileForm({
         </label>
         {dnsMode === "custom" && (
           <label>
-            DNS servers
+            <span>DNS servers</span>
             <textarea
+              required={!proxyEnabled}
               disabled={proxyEnabled}
               rows={3}
               placeholder={"192.0.2.1\n2001:db8::1"}
@@ -634,7 +640,7 @@ function ProfileForm({
       <section className="card form-section">
         <h2>Output and retention</h2>
         <label>
-          Retention in days
+          <span>Retention in days</span>
           <input
             type="number"
             min={0}
@@ -650,7 +656,7 @@ function ProfileForm({
           </small>
         </label>
         <label>
-          Page artifacts per run (MiB)
+          <span>Page artifacts per run (MiB)</span>
           <input
             type="number"
             min={1}
@@ -661,7 +667,7 @@ function ProfileForm({
           />
         </label>
         <label>
-          Log limit per run (KiB)
+          <span>Log limit per run (KiB)</span>
           <input
             type="number"
             min={1}
@@ -728,6 +734,27 @@ function ListForm({ initial }: { initial?: Entity<UrlList> }) {
     })),
   )
   const [batch, setBatch] = useState("")
+  const extracted = useMemo(() => extractUrls(batch), [batch])
+  const pending = useMemo(() => newUrls(extracted, entries), [extracted, entries])
+  const available = Math.max(0, maxListEntries - entries.filter((entry) => entry.url.trim()).length)
+  const count = Math.min(available, pending.length)
+  function addBatch() {
+    const urls = pending.slice(0, count)
+    let index = 0
+    const filled = entries.map((entry) =>
+      !entry.url.trim() && index < urls.length ? { ...entry, url: urls[index++] } : entry,
+    )
+    setEntries([
+      ...filled,
+      ...urls.slice(index).map((url) => ({
+        url,
+        readySelector: "",
+        hideSelector: "",
+        key: crypto.randomUUID(),
+      })),
+    ])
+    setBatch(pending.slice(count).join("\n"))
+  }
   const action = useAction()
   return (
     <form
@@ -738,14 +765,9 @@ function ListForm({ initial }: { initial?: Entity<UrlList> }) {
           const list = entries
             .filter(({ url }) => url.trim())
             .map(({ key: _key, ...entry }) => entry)
-          const pasted = batch
-            .split(/\r?\n/)
-            .map((url) => url.trim())
-            .filter(Boolean)
-            .map((url) => ({ url, readySelector: "", hideSelector: "" }))
           await api(initial ? `/lists/${initial.id}` : "/lists", initial ? "PUT" : "POST", {
             name,
-            entries: [...list, ...pasted],
+            entries: list,
           })
           navigate("/lists")
         })
@@ -754,7 +776,7 @@ function ListForm({ initial }: { initial?: Entity<UrlList> }) {
       <section className="card form-section">
         <h2>Pages</h2>
         <label>
-          List name
+          <span>List name</span>
           <input
             required
             maxLength={100}
@@ -762,12 +784,14 @@ function ListForm({ initial }: { initial?: Entity<UrlList> }) {
             onChange={(event) => setName(event.target.value)}
           />
         </label>
+        {entries.length !== 1 && <span className="required-group">URLs (at least one)</span>}
         {entries.map((entry, index) => (
           <div className="entry" key={entry.key}>
             <div className="entry-top">
               <label>
-                URL {index + 1}
+                <span>URL {index + 1}</span>
                 <input
+                  required={entries.length === 1}
                   value={entry.url}
                   placeholder="https://example.com"
                   onChange={(event) =>
@@ -843,18 +867,42 @@ function ListForm({ initial }: { initial?: Entity<UrlList> }) {
           Paste URLs in bulk
           <textarea
             rows={4}
-            placeholder="One URL per line"
+            placeholder="Paste URLs, Markdown links or text containing links"
             value={batch}
             onChange={(event) => setBatch(event.target.value)}
           />
         </label>
+        {batch.trim() && (
+          <div className="bulk-actions">
+            <small role="status">
+              {!extracted.length
+                ? "No valid HTTP or HTTPS URLs found."
+                : !pending.length
+                  ? "All URLs are already in the list."
+                  : pending.length > available
+                    ? `List limit: ${maxListEntries}. ${pending.length - count} URLs will remain here.`
+                    : `${count} new ${count === 1 ? "URL" : "URLs"} found. Add or clear before saving.`}
+            </small>
+            <button type="button" className="button secondary small" onClick={() => setBatch("")}>
+              Clear
+            </button>
+            <button
+              type="button"
+              className="button primary small"
+              disabled={!count}
+              onClick={addBatch}
+            >
+              <Plus size={16} /> Add{count ? ` (${count})` : ""}
+            </button>
+          </div>
+        )}
       </section>
       <ErrorBox>{action.error}</ErrorBox>
       <div className="form-actions">
         <Link className="button secondary" href="/lists">
           Cancel
         </Link>
-        <button className="button primary" type="submit" disabled={action.busy}>
+        <button className="button primary" type="submit" disabled={action.busy || !!batch.trim()}>
           <Save size={16} /> Save list
         </button>
       </div>
@@ -899,7 +947,7 @@ function OutputForm({ initial }: { initial: string }) {
         <FolderOpen size={20} /> Output folder
       </h2>
       <label>
-        Output directory
+        <span>Output directory</span>
         <input
           required
           value={value}
@@ -931,25 +979,74 @@ export function SettingsPage({ updates }: { updates: ReactNode }) {
     <>
       <PageTitle title="Settings">Manage Catchapage’s local settings.</PageTitle>
       <ErrorBox>{error}</ErrorBox>
-      {data?.browserReady !== undefined && (
-        <BrowserSetup ready={data.browserReady} onReady={refresh} />
-      )}
-      {data && <OutputForm initial={data.settings.outputRoot} />}
-      {data && <PrivacyForm initial={data.settings} />}
-      {updates}
-      <section className="card helper-card">
-        <div className="item-icon">
-          <CalendarClock size={20} />
-        </div>
-        <div>
-          <h2>Background worker</h2>
-          <p>View worker status and manage the user-session registration from Schedules.</p>
-        </div>
-        <Link href="/schedules" className="button secondary">
-          Schedules <ArrowRight size={16} />
-        </Link>
-      </section>
+      <div className="form settings">
+        {data?.browserReady !== undefined && (
+          <BrowserSetup ready={data.browserReady} onReady={refresh} />
+        )}
+        {data && <OutputForm initial={data.settings.outputRoot} />}
+        {data && <PrivacyForm initial={data.settings} />}
+        <TraySettings />
+        {updates}
+        <section className="card helper-card">
+          <div className="item-icon">
+            <CalendarClock size={20} />
+          </div>
+          <div>
+            <h2>Background worker</h2>
+            <p>View worker status and manage the user-session registration from Schedules.</p>
+          </div>
+          <Link href="/schedules" className="button secondary">
+            Schedules <ArrowRight size={16} />
+          </Link>
+        </section>
+      </div>
     </>
+  )
+}
+
+const trayMessages = {
+  off: "Show a menu bar or notification area icon while Catchapage is running, even after you close the browser tab.",
+  starting: "Connecting to the desktop…",
+  ready:
+    "Use the icon to reopen Catchapage or hide the icon. Closing the tab keeps background tasks running.",
+  missing:
+    "Waiting for a system tray. Enable a StatusNotifier host in your panel or an AppIndicator extension in GNOME.",
+  unavailable:
+    "The desktop tray is unavailable. Catchapage will retry automatically. Background jobs can still run.",
+}
+
+function TraySettings() {
+  type TrayState = { enabled: boolean; status: keyof typeof trayMessages }
+  const { data, setData, error, refresh } = useData<TrayState>("/settings/tray", 3000)
+  const action = useAction()
+  return (
+    <section className="card form-section">
+      <h2>System tray</h2>
+      <label className="check">
+        <input
+          type="checkbox"
+          disabled={!data || action.busy}
+          checked={data?.enabled ?? false}
+          onChange={(event) => {
+            const enabled = event.target.checked
+            setData({ enabled, status: enabled ? "starting" : "off" })
+            void action.run(async () => {
+              try {
+                setData(await api<TrayState>("/settings/tray", "PUT", { enabled }))
+              } catch (error) {
+                setData(data)
+                throw error
+              } finally {
+                refresh()
+              }
+            })
+          }}
+        />
+        Show Catchapage in the system tray
+      </label>
+      <small role="status">{data && trayMessages[data.status]}</small>
+      <ErrorBox>{error || action.error}</ErrorBox>
+    </section>
   )
 }
 
@@ -987,33 +1084,35 @@ function PrivacyForm({ initial }: { initial: PrivacySettings }) {
         />{" "}
         Allow ordinary captures to download uBlock Origin Lite
       </label>
-      <label>
-        Workspace artifact quota (MiB)
-        <input
-          type="number"
-          min={0}
-          max={1048576}
-          required
-          value={settings.diskQuotaMiB}
-          onChange={(event) =>
-            setSettings({ ...settings, diskQuotaMiB: event.target.valueAsNumber })
-          }
-        />
-        <small>Zero disables the quota. When full, new captures stop saving artifacts.</small>
-      </label>
-      <label>
-        Local session duration (minutes)
-        <input
-          type="number"
-          min={15}
-          max={1440}
-          required
-          value={settings.sessionMinutes}
-          onChange={(event) =>
-            setSettings({ ...settings, sessionMinutes: event.target.valueAsNumber })
-          }
-        />
-      </label>
+      <div className="field-grid">
+        <label>
+          <span>Workspace artifact quota (MiB)</span>
+          <input
+            type="number"
+            min={0}
+            max={1048576}
+            required
+            value={settings.diskQuotaMiB}
+            onChange={(event) =>
+              setSettings({ ...settings, diskQuotaMiB: event.target.valueAsNumber })
+            }
+          />
+          <small>Zero disables the quota. When full, new captures stop saving artifacts.</small>
+        </label>
+        <label>
+          <span>Local session duration (minutes)</span>
+          <input
+            type="number"
+            min={15}
+            max={1440}
+            required
+            value={settings.sessionMinutes}
+            onChange={(event) =>
+              setSettings({ ...settings, sessionMinutes: event.target.valueAsNumber })
+            }
+          />
+        </label>
+      </div>
       <div className="form-actions">
         <button
           className="button secondary"
@@ -1034,7 +1133,7 @@ function PrivacyForm({ initial }: { initial: PrivacySettings }) {
       </div>
       <small>The prepare action can contact GitHub using the application’s connection.</small>
       <ErrorBox>{action.error}</ErrorBox>
-      <output>{message}</output>
+      {message && <output>{message}</output>}
     </form>
   )
 }

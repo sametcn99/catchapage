@@ -8,6 +8,7 @@ export const mainFile = fileURLToPath(new URL("../dist/server/main.js", import.m
 export async function web(
   dataDir: string,
   portable?: { executable: string; cwd: string; env: NodeJS.ProcessEnv },
+  port = 0,
 ) {
   const child = spawn(
     portable?.executable ?? process.execPath,
@@ -15,7 +16,7 @@ export async function web(
       ...(portable ? [] : ["--no-env-file", mainFile]),
       "--no-open",
       "--port",
-      "0",
+      String(port),
       "--data-dir",
       dataDir,
     ],
@@ -42,8 +43,9 @@ export async function web(
   let link: string
   try {
     link = await until(() => {
-      if (child.exitCode !== null) throw new Error(`Web server exited: ${stderr}`)
-      return /Catchapage: (http:\/\/127\.0\.0\.1:\d+\/#access=[a-f\d]+)/.exec(stdout)?.[1]
+      const launch = /Catchapage: (http:\/\/127\.0\.0\.1:\d+\/#access=[a-f\d]+)/.exec(stdout)?.[1]
+      if (!launch && child.exitCode !== null) throw new Error(`Web server exited: ${stderr}`)
+      return launch
     })
   } catch (error) {
     await stop()
